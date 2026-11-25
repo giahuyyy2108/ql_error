@@ -38,14 +38,16 @@
     function renderReportFiles(files) {
         var box = $('#report-file-list').empty();
         files = files || [];
-        var statusCounts = { CHUA_SUA: 0, DA_SUA: 0 };
+        var statusCounts = { CHUA_SUA: 0, SUA_CHUA_DAT: 0, DA_SUA: 0, KHONG_LOI: 0 };
         files.forEach(function (file) {
             var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
-            if (status === 'CHUA_SUA' || status === 'DA_SUA') statusCounts[status]++;
+            if (Object.prototype.hasOwnProperty.call(statusCounts, status)) statusCounts[status]++;
         });
         $('#report-stat-total').text(files.length);
         $('#report-stat-unfixed').text(statusCounts.CHUA_SUA);
         $('#report-stat-fixed').text(statusCounts.DA_SUA);
+        $('#report-stat-retry').text(statusCounts.SUA_CHUA_DAT);
+        $('#report-stat-valid').text(statusCounts.KHONG_LOI);
         if (!files.length) { box.html('<div class="alert alert-warning">Không có file trong phạm vi đã chọn.</div>'); return; }
         function esc(value) { return $('<div>').text(value == null ? '' : value).html(); }
         function dateVi(value) {
@@ -62,8 +64,8 @@
         files.forEach(function (file, index) {
             var rowClass = Number(file.error_count || 0) > 0 ? 'report-file-error' : (Number(file.warning_count || 0) > 0 ? 'report-file-warning' : '');
             var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
-            var statusText = status === 'CHUA_SUA' ? 'Chưa sửa' : (status === 'DA_SUA' ? 'Đã sửa' : 'Không lỗi');
-            var statusClass = status === 'CHUA_SUA' ? 'label-danger' : (status === 'DA_SUA' ? 'label-success' : 'label-default');
+            var statusText = ({ CHUA_SUA: 'Chưa sửa', SUA_CHUA_DAT: 'Sửa chưa đạt', DA_SUA: 'Đã sửa', KHONG_LOI: 'Không lỗi' }[status] || 'Không xác định');
+            var statusClass = ({ CHUA_SUA: 'label-danger', SUA_CHUA_DAT: 'label-warning', DA_SUA: 'label-success', KHONG_LOI: 'label-default' }[status] || 'label-default');
             var errorDetail = file.error_fields || file.previous_error_detail || '';
             html += '<tr class="' + rowClass + '" data-file-status="' + (rowClass || 'normal') + '"><td>' + (index + 1) + '</td><td>' + esc(file.ma_lk) + '</td><td>' + esc(file.ma_bn) + '</td><td>' + esc(dateVi(file.ngay_vao)) + '</td><td>' + esc(dateVi(file.ngay_ra)) + '</td><td>' + esc(errorDetail || '-') + '</td><td><span class="label ' + statusClass + '">' + statusText + '</span></td><td class="text-right">' + esc(file.total_amount) + '</td></tr>';
         });
@@ -278,18 +280,19 @@
                 function cell(value) { return '<td>' + String(value == null ? '' : value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</td>'; }
                 function correctionStatusText(file) {
                     var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
-                    return status === 'DA_SUA' ? 'Đã sửa' : (status === 'CHUA_SUA' ? 'Chưa sửa' : 'Không lỗi');
+                    return ({ CHUA_SUA: 'Chưa sửa', SUA_CHUA_DAT: 'Sửa chưa đạt', DA_SUA: 'Đã sửa', KHONG_LOI: 'Không lỗi' }[status] || 'Không xác định');
                 }
                 function evaluationTable(files) {
-                    var evaluation = { total: 0, valid: 0, fixed: 0, unfixed: 0 };
+                    var evaluation = { total: 0, valid: 0, fixed: 0, unfixed: 0, retry: 0 };
                     (files || []).forEach(function (file) {
                         evaluation.total++;
                         if (Number(file.error_count || 0) === 0) evaluation.valid++;
                         var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
                         if (status === 'DA_SUA') evaluation.fixed++;
                         if (status === 'CHUA_SUA') evaluation.unfixed++;
+                        if (status === 'SUA_CHUA_DAT') evaluation.retry++;
                     });
-                    var evaluatedTotal = evaluation.fixed + evaluation.unfixed;
+                    var evaluatedTotal = evaluation.fixed + evaluation.unfixed + evaluation.retry;
                     var completionRate = evaluatedTotal ? (evaluation.fixed * 100 / evaluatedTotal).toFixed(1) + '%' : '100%';
                     return '<table data-sheet-name="ĐÁNH GIÁ" border="1"><tr><th>CHỈ TIÊU</th><th>GIÁ TRỊ</th></tr>'
                         + '<tr>' + cell('KHOA') + cell($('#report-khoa option:selected').text().trim()) + '</tr>'
@@ -297,8 +300,9 @@
                         + '<tr>' + cell('FILE HỢP LỆ') + cell(evaluation.valid) + '</tr>'
                         + '<tr>' + cell('ĐÃ SỬA') + cell(evaluation.fixed) + '</tr>'
                         + '<tr>' + cell('CHƯA SỬA') + cell(evaluation.unfixed) + '</tr>'
+                        + '<tr>' + cell('SỬA CHƯA ĐẠT') + cell(evaluation.retry) + '</tr>'
                         + '<tr>' + cell('TỶ LỆ HOÀN THÀNH') + cell(completionRate) + '</tr>'
-                        + '<tr>' + cell('KẾT LUẬN') + cell(evaluation.unfixed ? ('CÒN ' + evaluation.unfixed + ' FILE CHƯA SỬA') : 'ĐÃ HOÀN TẤT') + '</tr></table>';
+                        + '<tr>' + cell('KẾT LUẬN') + cell((evaluation.unfixed + evaluation.retry) ? ('CÒN ' + (evaluation.unfixed + evaluation.retry) + ' FILE CẦN SỬA') : 'ĐÃ HOÀN TẤT') + '</tr></table>';
                 }
                 function departmentSummaryTable(files) {
                     var grouped = {};
@@ -306,7 +310,7 @@
                         var code = String(file.id_khoa || '').trim();
                         var name = String(file.khoa_name || '').trim();
                         var key = code || name || 'KHONG_XAC_DINH';
-                        if (!grouped[key]) grouped[key] = { code: code, name: name || 'Không xác định', total: 0, error: 0, valid: 0, fixed: 0, unfixed: 0 };
+                        if (!grouped[key]) grouped[key] = { code: code, name: name || 'Không xác định', total: 0, error: 0, valid: 0, fixed: 0, unfixed: 0, retry: 0 };
                         var item = grouped[key];
                         var errorCount = Number(file.error_count || 0);
                         var status = String(file.correction_status || (errorCount > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
@@ -315,15 +319,16 @@
                         else item.valid++;
                         if (status === 'DA_SUA') item.fixed++;
                         if (status === 'CHUA_SUA') item.unfixed++;
+                        if (status === 'SUA_CHUA_DAT') item.retry++;
                     });
                     var rows = Object.keys(grouped).map(function (key) { return grouped[key]; }).sort(function (a, b) { return a.name.localeCompare(b.name, 'vi'); });
-                    var table = '<table data-sheet-name="TỔNG HỢP KHOA" border="1"><tr><th>STT</th><th>Mã khoa</th><th>Tên khoa</th><th>Tổng file</th><th>Số file lỗi</th><th>Số file hợp lệ</th><th>Số file đã sửa</th><th>Số file chưa sửa</th></tr>';
-                    var totals = { total: 0, error: 0, valid: 0, fixed: 0, unfixed: 0 };
+                    var table = '<table data-sheet-name="TỔNG HỢP KHOA" border="1"><tr><th>STT</th><th>Mã khoa</th><th>Tên khoa</th><th>Tổng file</th><th>Số file lỗi</th><th>Số file hợp lệ</th><th>Số file đã sửa</th><th>Số file chưa sửa</th><th>Số file sửa chưa đạt</th></tr>';
+                    var totals = { total: 0, error: 0, valid: 0, fixed: 0, unfixed: 0, retry: 0 };
                     rows.forEach(function (row, index) {
-                        table += '<tr>' + [index + 1, row.code, row.name, row.total, row.error, row.valid, row.fixed, row.unfixed].map(cell).join('') + '</tr>';
+                        table += '<tr>' + [index + 1, row.code, row.name, row.total, row.error, row.valid, row.fixed, row.unfixed, row.retry].map(cell).join('') + '</tr>';
                         Object.keys(totals).forEach(function (key) { totals[key] += row[key]; });
                     });
-                    table += '<tr>' + ['', '', 'TỔNG CỘNG', totals.total, totals.error, totals.valid, totals.fixed, totals.unfixed].map(cell).join('') + '</tr>';
+                    table += '<tr>' + ['', '', 'TỔNG CỘNG', totals.total, totals.error, totals.valid, totals.fixed, totals.unfixed, totals.retry].map(cell).join('') + '</tr>';
                     return table + '</table>';
                 }
                 function monthDailyErrorSummaryTable(files, errorRows, monthValue) {
@@ -359,14 +364,15 @@
                 }
                 var html = '<html><head><meta charset="utf-8"></head><body>';
                 if (type === 'month') {
-                    var evaluation = { total: 0, fixed: 0, unfixed: 0 };
+                    var evaluation = { total: 0, fixed: 0, unfixed: 0, retry: 0 };
                     (response.files || []).forEach(function (file) {
                         evaluation.total++;
                         var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
                         if (status === 'DA_SUA') evaluation.fixed++;
                         if (status === 'CHUA_SUA') evaluation.unfixed++;
+                        if (status === 'SUA_CHUA_DAT') evaluation.retry++;
                     });
-                    var evaluatedTotal = evaluation.fixed + evaluation.unfixed;
+                    var evaluatedTotal = evaluation.fixed + evaluation.unfixed + evaluation.retry;
                     var completionRate = evaluatedTotal ? (evaluation.fixed * 100 / evaluatedTotal).toFixed(1) + '%' : '100%';
                     html += '<table data-sheet-name="ĐÁNH GIÁ" border="1"><tr><th>CHỈ TIÊU</th><th>GIÁ TRỊ</th></tr>';
                     if ($('#report-scope').val() === 'khoa') {
@@ -375,8 +381,9 @@
                     html += '<tr>' + cell('TỔNG FILE') + cell(evaluation.total) + '</tr>'
                         + '<tr>' + cell('ĐÃ SỬA') + cell(evaluation.fixed) + '</tr>'
                         + '<tr>' + cell('CHƯA SỬA') + cell(evaluation.unfixed) + '</tr>'
+                        + '<tr>' + cell('SỬA CHƯA ĐẠT') + cell(evaluation.retry) + '</tr>'
                         + '<tr>' + cell('TỶ LỆ HOÀN THÀNH') + cell(completionRate) + '</tr>'
-                        + '<tr>' + cell('KẾT LUẬN') + cell(evaluation.unfixed ? ('CÒN ' + evaluation.unfixed + ' FILE CHƯA SỬA') : 'ĐÃ HOÀN TẤT') + '</tr></table>';
+                        + '<tr>' + cell('KẾT LUẬN') + cell((evaluation.unfixed + evaluation.retry) ? ('CÒN ' + (evaluation.unfixed + evaluation.retry) + ' FILE CẦN SỬA') : 'ĐÃ HOÀN TẤT') + '</tr></table>';
                     var dates = [], grouped = {};
                     var monthParts = value.split('-');
                     var monthYear = Number(monthParts[0]), monthNumber = Number(monthParts[1]);

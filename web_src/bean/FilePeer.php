@@ -4,6 +4,14 @@ class RevalidationQueueBusyException extends RuntimeException
 {
 }
 
+class XmlImportBusyException extends RuntimeException
+{
+}
+
+class XmlImportRejectedException extends RuntimeException
+{
+}
+
 class FilePeer
 {
     const MAX_DEADLOCK_RETRIES = 3;
@@ -666,7 +674,7 @@ class FilePeer
     public function getByIdForKhoa($id, $idKhoa)
     {
         $statement = $this->connection->prepare(
-            'SELECT id, ten, ma_lk, ma_bn, ho_ten, thongtin_bn, file_path, processing_status, validation_result,
+            'SELECT id, ten, ma_lk AS ma_lk, ma_bn AS ma_bn, ho_ten, thongtin_bn, file_path, processing_status, validation_result,
                     id_khoa, da_day_cong, update_at
              FROM `file` WHERE id = ? AND id_khoa = ? LIMIT 1'
         );
@@ -709,7 +717,7 @@ class FilePeer
         $this->connection->begin_transaction();
         try {
             $select = $this->connection->prepare(
-                'SELECT f.id, f.ten, f.ma_lk, f.file_path, kp.ten AS khoa_name
+                'SELECT f.id, f.ten, f.ma_lk AS ma_lk, f.file_path, kp.ten AS khoa_name
                  FROM `file` f
                  LEFT JOIN `khoa_phong` kp ON kp.ma = f.id_khoa
                  WHERE f.id = ? AND f.id_khoa = ?
@@ -754,9 +762,13 @@ class FilePeer
         return true;
     }
 
-    private function fileSummaryFromValidation($json, $patientInfoJson = null)
-    {
-        $summary = array(
+
+    private function fileSummaryFromValidation(
+        $json,
+        $patientInfoJson = null,
+        $reportOnly = false
+    ) {
+        $summary = [
             'ma_the_bhyt' => '',
             'ngay_sinh' => '',
             'gioi_tinh' => '',
@@ -768,64 +780,189 @@ class FilePeer
             'warning_count' => 0,
             'error_fields' => '',
             'total_amount' => 0
-        );
-        $patientInfo = json_decode((string) $patientInfoJson, true);
-        foreach (array('maThe' => 'ma_the_bhyt', 'ngaySinh' => 'ngay_sinh',
-            'gioiTinh' => 'gioi_tinh', 'maSoBHXH' => 'ma_so_bhxh',
-            'diaChi' => 'dia_chi') as $field => $target) {
-            if (is_array($patientInfo) && isset($patientInfo[$field]) && is_scalar($patientInfo[$field])) {
-                $summary[$target] = trim((string) $patientInfo[$field]);
+        ];
+
+        // Chấp nhận JSON chuỗi hoặc mảng đã decode.
+        $patientInfo = is_array($patientInfoJson)
+            ? $patientInfoJson
+            : json_decode((string) $patientInfoJson, true);
+
+        if (is_array($patientInfo)) {
+
+            $patientFields = $reportOnly
+                ? ['maThe' => 'ma_the_bhyt']
+                : [
+                    'maThe' => 'ma_the_bhyt',
+                    'ngaySinh' => 'ngay_sinh',
+                    'gioiTinh' => 'gioi_tinh',
+                    'maSoBHXH' => 'ma_so_bhxh',
+                    'diaChi' => 'dia_chi'
+                ];
+
+            foreach ($patientFields as $source => $target) {
+                if (
+                    isset($patientInfo[$source]) &&
+                    is_scalar($patientInfo[$source])
+                ) {
+                    $summary[$target] = trim(
+                        (string) $patientInfo[$source]
+                    );
+                }
             }
         }
-        $validation = json_decode((string) $json, true);
-        if (!is_array($validation)) return $summary;
 
-        $fieldMap = array(
-            'MA_THE_BHYT' => 'ma_the_bhyt',
-            'NGAY_SINH' => 'ngay_sinh',
-            'GIOI_TINH' => 'gioi_tinh',
-            'MA_SO_BHXH' => 'ma_so_bhxh',
-            'DIA_CHI' => 'dia_chi',
-            'NGAY_VAO' => 'ngay_vao',
-            'NGAY_RA' => 'ngay_ra',
-            'T_TONGCHI_BV' => 'total_amount'
-        );
+        // Tránh json_decode lần thứ hai.
+        $validation = is_array($json)
+            ? $json
+            : json_decode((string) $json, true);
+
+        if (!is_array($validation)) {
+            return $summary;
+        }
+
+        // Chỉ ánh xạ trường cần dùng cho báo cáo.
+        $fieldMap = $reportOnly
+            ? [
+                'MA_THE_BHYT' => 'ma_the_bhyt',
+                'NGAY_VAO' => 'ngay_vao',
+                'NGAY_RA' => 'ngay_ra',
+                'T_TONGCHI_BV' => 'total_amount'
+            ]
+            : [
+                'MA_THE_BHYT' => 'ma_the_bhyt',
+                'NGAY_SINH' => 'ngay_sinh',
+                'GIOI_TINH' => 'gioi_tinh',
+                'MA_SO_BHXH' => 'ma_so_bhxh',
+                'DIA_CHI' => 'dia_chi',
+                'NGAY_VAO' => 'ngay_vao',
+                'NGAY_RA' => 'ngay_ra',
+                'T_TONGCHI_BV' => 'total_amount'
+            ];
+
+        $xml1Only = [
+            'MA_THE_BHYT' => true,
+            'NGAY_SINH' => true,
+            'GIOI_TINH' => true,
+            'MA_SO_BHXH' => true,
+            'DIA_CHI' => true
+        ];
+
+        $errorFields = [];
+
         foreach ($validation as $item) {
-            if (!is_array($item)) continue;
-            $fileType = isset($item['file_type']) ? trim((string) $item['file_type']) : '';
-            $summary['error_count'] += isset($item['error_count'])
-                ? (int) $item['error_count']
-                : (isset($item['errors']) && is_array($item['errors']) ? count($item['errors']) : 0);
-            $summary['warning_count'] += isset($item['warning_count'])
-                ? (int) $item['warning_count'] : 0;
-            foreach (array('valid_fields', 'errors') as $collectionName) {
-                $fields = isset($item[$collectionName]) && is_array($item[$collectionName])
-                    ? $item[$collectionName] : array();
+
+            if (!is_array($item)) {
+                continue;
+            }
+
+            $fileType = trim(
+                (string) ($item['file_type'] ?? '')
+            );
+
+            $isXml1 = strtoupper($fileType) === 'XML1';
+            $errors = $item['errors'] ?? null;
+
+            // Bỏ qua thống kê khi chỉ lấy dữ liệu báo cáo.
+            if (!$reportOnly) {
+
+                $summary['error_count'] += isset($item['error_count'])
+                    ? (int) $item['error_count']
+                    : (is_array($errors) ? count($errors) : 0);
+
+                $summary['warning_count'] += isset($item['warning_count'])
+                    ? (int) $item['warning_count']
+                    : 0;
+            }
+
+            foreach (['valid_fields', 'errors'] as $collectionName) {
+
+                $fields = $item[$collectionName] ?? null;
+
+                if (!is_array($fields)) {
+                    continue;
+                }
+
                 foreach ($fields as $field) {
-                    $fieldName = isset($field['field_name']) ? $field['field_name'] : '';
-                    $isWarning = isset($field['severity']) && strtolower((string) $field['severity']) === 'warning';
-                    if ($collectionName === 'errors' && !$isWarning && $fieldName !== '') {
-                        $errorFieldName = $fieldName;
-                        if ($fileType !== '' && stripos($fieldName, $fileType . '.') !== 0) {
-                            $errorFieldName = $fileType . '.' . $fieldName;
-                        }
-                        $existing = $summary['error_fields'] === '' ? array() : explode(', ', $summary['error_fields']);
-                        $existing[] = $errorFieldName;
-                        $summary['error_fields'] = implode(', ', $existing);
+
+                    if (!is_array($field)) {
+                        continue;
                     }
-                    if (!isset($fieldMap[$fieldName])) continue;
-                    if (in_array($fieldName, array('MA_THE_BHYT', 'NGAY_SINH', 'GIOI_TINH', 'MA_SO_BHXH', 'DIA_CHI'), true)
-                        && strtoupper($fileType) !== 'XML1') continue;
+
+                    $fieldName = (string) (
+                        $field['field_name'] ?? ''
+                    );
+
+                    // Gom lỗi vào mảng thay vì nối chuỗi liên tục.
+                    if (
+                        !$reportOnly &&
+                        $collectionName === 'errors' &&
+                        $fieldName !== ''
+                    ) {
+                        $isWarning = isset($field['severity'])
+                            && strtolower(
+                                (string) $field['severity']
+                            ) === 'warning';
+
+                        if (!$isWarning) {
+
+                            $errorFieldName = $fieldName;
+
+                            if (
+                                $fileType !== '' &&
+                                stripos(
+                                    $fieldName,
+                                    $fileType . '.'
+                                ) !== 0
+                            ) {
+                                $errorFieldName =
+                                    $fileType . '.' . $fieldName;
+                            }
+
+                            $errorFields[] = $errorFieldName;
+                        }
+                    }
+
+                    // Không thuộc nhóm trường cần lấy.
+                    if (!isset($fieldMap[$fieldName])) {
+                        continue;
+                    }
+
+                    // Các trường này chỉ lấy từ XML1.
+                    if (
+                        isset($xml1Only[$fieldName]) &&
+                        !$isXml1
+                    ) {
+                        continue;
+                    }
+
                     $key = $fieldMap[$fieldName];
-                    if ($summary[$key] === '' || $summary[$key] === 0) {
-                        $summary[$key] = isset($field['value']) && is_scalar($field['value'])
-                            ? (string) $field['value'] : '';
+
+                    if (
+                        $summary[$key] === '' ||
+                        $summary[$key] === 0
+                    ) {
+                        $value = $field['value'] ?? null;
+
+                        $summary[$key] = is_scalar($value)
+                            ? (string) $value
+                            : '';
                     }
                 }
             }
         }
+
+        // Chỉ nối chuỗi đúng một lần.
+        if (!$reportOnly) {
+            $summary['error_fields'] = implode(
+                ', ',
+                $errorFields
+            );
+        }
+
         return $summary;
     }
+
+
 
     public function getErrorReportRows($date, $to = null, $idKhoa = null)
     {
@@ -852,11 +989,13 @@ class FilePeer
 
         $sql .= " ORDER BY update_at DESC, id DESC";
 
+
         $statement = $this->connection->prepare($sql);
 
         if (!$statement) {
             throw new RuntimeException(
-                'Không thể chuẩn bị dữ liệu báo cáo lỗi.'
+                'Không thể chuẩn bị báo cáo lỗi: '
+                . $this->connection->error
             );
         }
 
@@ -869,11 +1008,11 @@ class FilePeer
 
             if (!$statement->execute()) {
                 throw new RuntimeException(
-                    'Không thể thực thi truy vấn báo cáo lỗi.'
+                    'Không thể thực thi báo cáo lỗi: '
+                    . $statement->error
                 );
             }
 
-            // Đọc trực tiếp từng bản ghi, không tải toàn bộ result set.
             if (!$statement->bind_result(
                 $maLk,
                 $maBn,
@@ -883,7 +1022,7 @@ class FilePeer
                 $thongtinBn
             )) {
                 throw new RuntimeException(
-                    'Không thể liên kết dữ liệu báo cáo lỗi.'
+                    'Không thể liên kết dữ liệu báo cáo.'
                 );
             }
 
@@ -891,28 +1030,27 @@ class FilePeer
 
             while ($statement->fetch()) {
 
-                // Decode JSON một lần tại đây.
-                $validation = json_decode($validationJson, true);
+                // JSON chỉ decode một lần.
+                $validation = json_decode(
+                    (string) $validationJson,
+                    true
+                );
 
-                if (!is_array($validation) || empty($validation)) {
+                if (!is_array($validation) || !$validation) {
                     continue;
                 }
 
-                // Chỉ khởi tạo khi có lỗi hợp lệ.
-                $summary = null;
-                $documentDate = null;
-
-                $status = $processingStatus === 'failed'
-                    ? 'CHƯA FIX'
-                    : 'ĐÃ FIX';
+                $rowTemplate = null;
 
                 foreach ($validation as $validationItem) {
 
-                    if (
-                        !is_array($validationItem) ||
-                        empty($validationItem['errors']) ||
-                        !is_array($validationItem['errors'])
-                    ) {
+                    if (!is_array($validationItem)) {
+                        continue;
+                    }
+
+                    $errors = $validationItem['errors'] ?? null;
+
+                    if (!is_array($errors) || !$errors) {
                         continue;
                     }
 
@@ -920,72 +1058,90 @@ class FilePeer
                         $validationItem['file_type'] ?? ''
                     );
 
-                    foreach ($validationItem['errors'] as $error) {
+                    foreach ($errors as $error) {
 
                         if (!is_array($error)) {
                             continue;
                         }
 
-                        // Chỉ tính thông tin bệnh nhân khi thực sự có lỗi.
-                        if ($summary === null) {
+                        // Chỉ xử lý dữ liệu chung một lần/hồ sơ.
+                        if ($rowTemplate === null) {
+
                             $summary = $this->fileSummaryFromValidation(
-                                $validationJson,
-                                $thongtinBn
+                                $validation,
+                                $thongtinBn,
+                                true
                             );
 
-                            $documentDate = $this->formatDocumentDate(
-                                $ngayLap
-                            );
+                            $rowTemplate = [
+                                'ma_lk' => (string) $maLk,
+                                'ma_bn' => (string) ($maBn ?? ''),
+
+                                'ma_the_bhyt' => $summary['ma_the_bhyt'],
+                                'ngay_vao' => $summary['ngay_vao'],
+                                'ngay_ra' => $summary['ngay_ra'],
+                                'total_amount' => $summary['total_amount'],
+
+                                'xml' => '',
+                                'field' => '',
+                                'value' => '',
+                                'error' => '',
+                                'rule_id' => null,
+                                'rule_name' => '',
+                                'severity' => 'error',
+                                'notes' => '',
+
+                                'date' => $this->formatDocumentDate(
+                                    $ngayLap
+                                ),
+
+                                'status' => $processingStatus === 'failed'
+                                    ? 'CHƯA FIX'
+                                    : 'ĐÃ FIX'
+                            ];
                         }
 
-                        $reportRows[] = [
-                            'ma_lk' => (string) $maLk,
-                            'ma_bn' => (string) ($maBn ?? ''),
+                        // Sao chép mẫu theo cơ chế copy-on-write.
+                        $row = $rowTemplate;
 
-                            'ma_the_bhyt' => $summary['ma_the_bhyt'],
-                            'ngay_vao' => $summary['ngay_vao'],
-                            'ngay_ra' => $summary['ngay_ra'],
-                            'total_amount' => $summary['total_amount'],
+                        $row['xml'] = $xmlType;
 
-                            'xml' => $xmlType,
+                        $row['field'] = (string) (
+                            $error['field_name']
+                            ?? $error['display_name']
+                            ?? ''
+                        );
 
-                            'field' => (string) (
-                                $error['field_name']
-                                ?? $error['display_name']
-                                ?? ''
-                            ),
+                        $value = $error['value'] ?? null;
 
-                            'value' => isset($error['value'])
-                                && is_scalar($error['value'])
-                                    ? (string) $error['value']
-                                    : '',
+                        $row['value'] = is_scalar($value)
+                            ? (string) $value
+                            : '';
 
-                            'error' => (string) (
-                                $error['message'] ?? 'Lỗi validation'
-                            ),
+                        $row['error'] = (string) (
+                            $error['message'] ?? 'Lỗi validation'
+                        );
 
-                            'rule_id' => isset($error['rule_id'])
-                                ? (int) $error['rule_id']
-                                : null,
+                        $row['rule_id'] = isset($error['rule_id'])
+                            ? (int) $error['rule_id']
+                            : null;
 
-                            'rule_name' => (string) (
-                                $error['display_name'] ?? ''
-                            ),
+                        $row['rule_name'] = (string) (
+                            $error['display_name'] ?? ''
+                        );
 
-                            'severity' => (string) (
-                                $error['severity'] ?? 'error'
-                            ),
+                        $row['severity'] = (string) (
+                            $error['severity'] ?? 'error'
+                        );
 
-                            'notes' => '',
-                            'date' => $documentDate,
-                            'status' => $status
-                        ];
+                        $reportRows[] = $row;
                     }
                 }
             }
+
             if ($statement->errno) {
                 throw new RuntimeException(
-                    'Lỗi khi đọc dữ liệu báo cáo: ' . $statement->error
+                    'Lỗi đọc báo cáo: ' . $statement->error
                 );
             }
 
@@ -999,11 +1155,15 @@ class FilePeer
     public function getAllFileReportRows($date, $to = null, $idKhoa = null)
     {
         $to = $to ?: date('Y-m-d', strtotime($date . ' +1 day'));
-        $sql = 'SELECT f.ma_lk, f.ma_bn, f.ngay_lap, f.processing_status, f.validation_result, f.thongtin_bn,
+        $sql = 'SELECT f.ma_lk AS ma_lk, f.ma_bn AS ma_bn, f.ngay_lap AS ngay_lap, f.processing_status, f.validation_result, f.thongtin_bn,
                     f.id_khoa, kp.ten AS khoa_name,
+                    (SELECT h.old_validation_result FROM file_history h
+                        WHERE h.file_id = f.id AND h.ma_lk = f.ma_lk COLLATE utf8mb4_unicode_ci
+                        ORDER BY h.replaced_at DESC, h.id DESC LIMIT 1) AS previous_validation,
                     (SELECT l.error_detail
                         FROM file_audit_logs l
-                        WHERE l.ma_lk = f.ma_lk COLLATE utf8mb4_unicode_ci
+                        WHERE l.file_id = f.id AND l.ma_lk = f.ma_lk COLLATE utf8mb4_unicode_ci
+                        AND l.action IN (\'CREATE\', \'UPDATE\', \'REVALIDATE\', \'REVALIDATE_BEFORE\')
                         AND l.error_detail IS NOT NULL
                         AND TRIM(l.error_detail) <> \'\'
                         ORDER BY l.created_at DESC, l.id DESC
@@ -1026,7 +1186,12 @@ class FilePeer
         while ($file = $result->fetch_assoc()) {
             $summary = $this->fileSummaryFromValidation($file['validation_result'], $file['thongtin_bn']);
             $hasCurrentErrors = (int) $summary['error_count'] > 0;
-            $hadPreviousErrors = trim((string) $file['previous_error_detail']) !== '';
+            $previous = $this->fileSummaryFromValidation($file['previous_validation']);
+            $previousVersionFailed = (int) $previous['error_count'] > 0;
+            $hadPreviousErrors = $previousVersionFailed || trim((string) $file['previous_error_detail']) !== '';
+            $correctionStatus = $hasCurrentErrors
+                ? ($previousVersionFailed ? 'SUA_CHUA_DAT' : 'CHUA_SUA')
+                : ($hadPreviousErrors ? 'DA_SUA' : 'KHONG_LOI');
             $rows[] = array(
                 'ma_lk' => (string) $file['ma_lk'], 'ma_bn' => (string) ($file['ma_bn'] ?: ''),
                 'id_khoa' => (string) ($file['id_khoa'] ?: ''),
@@ -1035,8 +1200,9 @@ class FilePeer
                 'ngay_ra' => $summary['ngay_ra'], 'error_count' => $summary['error_count'],
                 'warning_count' => $summary['warning_count'],
                 'error_fields' => $summary['error_fields'],
-                'previous_error_detail' => $hadPreviousErrors ? (string) $file['previous_error_detail'] : '',
-                'correction_status' => $hasCurrentErrors ? 'CHUA_SUA' : ($hadPreviousErrors ? 'DA_SUA' : 'KHONG_LOI'),
+                'previous_error_detail' => trim((string) $file['previous_error_detail']) !== ''
+                    ? (string) $file['previous_error_detail'] : $previous['error_fields'],
+                'correction_status' => $correctionStatus,
                 'total_amount' => $summary['total_amount'], 'date' => $this->formatDocumentDate($file['ngay_lap'])
             );
         }
@@ -1046,14 +1212,30 @@ class FilePeer
         return $rows;
     }
 
+
     private function formatDocumentDate($value)
     {
-        $value = preg_replace('/\D/', '', (string) $value);
-        if (strlen($value) < 8) return '';
+        $digits = preg_replace(
+            '/\D+/',
+            '',
+            (string) $value
+        );
 
-        $date = DateTime::createFromFormat('!Ymd', substr($value, 0, 8));
-        return $date ? $date->format('d.m.Y') : '';
+        if (strlen($digits) < 8) {
+            return '';
+        }
+
+        $ymd = substr($digits, 0, 8);
+
+        $date = DateTime::createFromFormat('!Ymd', $ymd);
+
+        if (!$date || $date->format('Ymd') !== $ymd) {
+            return '';
+        }
+
+        return $date->format('d.m.Y');
     }
+
 
     public function maLkExists($maLk)
     {
@@ -1070,21 +1252,93 @@ class FilePeer
         return $exists;
     }
 
-    public function getByMaLk($maLk)
+    public function acquireImportLock($maLk)
+    {
+        // Use the same case, accent and trailing-space equivalence as file.MA_LK.
+        $statement = $this->connection->prepare("SELECT CONCAT('ql_xml_', SHA1(WEIGHT_STRING(RTRIM(CONVERT(? USING utf8mb4)) COLLATE utf8mb4_general_ci)))");
+        if (!$statement) throw new RuntimeException('Không thể chuẩn bị khóa import XML.');
+        try {
+            $maLk = (string) $maLk;
+            $statement->bind_param('s', $maLk);
+            if (!$statement->execute() || !$statement->bind_result($key) || !$statement->fetch() || !$key) {
+                throw new RuntimeException('Không thể xác định khóa import XML.');
+            }
+        } finally {
+            $statement->close();
+        }
+        $statement = $this->connection->prepare('SELECT GET_LOCK(?, 0)');
+        if (!$statement) throw new RuntimeException('Không thể chuẩn bị nhận khóa import XML.');
+        try {
+            $statement->bind_param('s', $key);
+            if (!$statement->execute() || !$statement->bind_result($locked) || !$statement->fetch() || $locked === null) {
+                throw new RuntimeException('Không thể nhận khóa import XML.');
+            }
+            if ((int) $locked !== 1) throw new XmlImportBusyException('Hồ sơ đang được worker khác xử lý.');
+            return $key;
+        } finally {
+            $statement->close();
+        }
+    }
+
+    public function releaseImportLock($key)
+    {
+        $statement = $this->connection->prepare('SELECT RELEASE_LOCK(?)');
+        $statement->bind_param('s', $key);
+        $statement->execute();
+        $statement->close();
+    }
+
+    public function beginImportTransaction()
+    {
+        if (!$this->connection->begin_transaction()) throw new RuntimeException('Không thể mở giao dịch import XML.');
+    }
+
+    public function commitImportTransaction()
+    {
+        if (!$this->connection->commit()) throw new RuntimeException('Không thể xác nhận giao dịch import XML.');
+        $this->clearFileListCache();
+    }
+
+    public function rollbackImportTransaction()
+    {
+        if (!$this->connection->rollback()) throw new RuntimeException('Không thể hoàn tác giao dịch import XML.');
+        $this->clearFileListCache();
+    }
+
+    public function assertImportKhoa($username, $newKhoa, $existing)
+    {
+        if (trim((string) $username) === '') return; // File từ thư mục watcher nội bộ.
+        $statement = $this->connection->prepare('SELECT adminType, id_khoa FROM `user` WHERE username = ? LIMIT 1');
+        $statement->bind_param('s', $username);
+        $statement->execute();
+        $actor = $statement->get_result()->fetch_assoc();
+        $statement->close();
+        if ($actor && (int) $actor['adminType'] === 1) return;
+        $khoa = $actor ? trim((string) $actor['id_khoa']) : '';
+        if ($khoa === '' || strcasecmp($khoa, (string) $newKhoa) !== 0
+            || ($existing && strcasecmp($khoa, (string) $existing['id_khoa']) !== 0)) {
+            throw new XmlImportRejectedException('Tài khoản không có quyền import hoặc thay thế hồ sơ của khoa này.');
+        }
+    }
+
+    public function getByMaLk($maLk, $forUpdate = false)
     {
         $statement = $this->connection->prepare(
-            'SELECT id, ten, ma_lk, kichthuoc, file_path, processing_status, validation_result, id_khoa
-             FROM `file` WHERE ma_lk = ? LIMIT 1'
+            'SELECT id, ten, ma_lk AS ma_lk, kichthuoc, file_path, processing_status, validation_result, id_khoa
+             FROM `file` WHERE ma_lk = ? LIMIT 1' . ($forUpdate ? ' FOR UPDATE' : '')
         );
         if (!$statement) {
             throw new RuntimeException('Không thể đọc hồ sơ theo MA_LK.');
         }
-        $statement->bind_param('s', $maLk);
-        $statement->execute();
-        $result = $statement->get_result();
-        $row = $result ? $result->fetch_assoc() : null;
-        $statement->close();
-        return $row ?: false;
+        try {
+            $statement->bind_param('s', $maLk);
+            if (!$statement->execute() || !($result = $statement->get_result())) {
+                throw new RuntimeException('Không thể truy vấn hồ sơ theo MA_LK.');
+            }
+            return $result->fetch_assoc() ?: false;
+        } finally {
+            $statement->close();
+        }
     }
 
     public function insert(
@@ -1145,15 +1399,9 @@ class FilePeer
             @unlink($metaPath);
         }
 
-        $deleteQueue = $this->connection->prepare(
-            'DELETE FROM `xml_upload_queue` WHERE file_name = ?'
-        );
-        $deleteQueue->bind_param('s', $queuedFileName);
-        $deleteQueue->execute();
-        $deleteQueue->close();
-
         $id = $statement->insert_id;
         $statement->close();
+        $this->removeUploadQueue($queuedFileName);
         $this->clearFileListCache();
         return $id;
     }
@@ -1200,14 +1448,7 @@ class FilePeer
         }
         $statement->close();
 
-        $deleteQueue = $this->connection->prepare(
-            'DELETE FROM `xml_upload_queue` WHERE file_name = ?'
-        );
-        if ($deleteQueue) {
-            $deleteQueue->bind_param('s', $queuedFileName);
-            $deleteQueue->execute();
-            $deleteQueue->close();
-        }
+        $this->removeUploadQueue($queuedFileName);
         $this->clearFileListCache();
         return true;
     }
@@ -1294,7 +1535,19 @@ class FilePeer
         $id = $fileId === null ? null : (int) $fileId;
         $query->bind_param('issssssss', $id, $maLk, $fileName, $action, $username, $khoaName, $oldPath, $newPath, $errorDetail);
         if (!$query->execute()) throw new RuntimeException('Không thể lưu nhật ký truy vết.');
+        $auditId = (int) $query->insert_id;
         $query->close();
+        return $auditId;
+    }
+
+    public function hasImportAudit($auditId, $maLk, $filePath)
+    {
+        $query = $this->connection->prepare('SELECT id FROM file_audit_logs WHERE id = ? AND ma_lk = ? AND file_path_new = ? LIMIT 1');
+        $query->bind_param('iss', $auditId, $maLk, $filePath);
+        $query->execute();
+        $found = (bool) $query->get_result()->fetch_assoc();
+        $query->close();
+        return $found;
     }
 
     public function getAuditLogs($maLk)
@@ -1427,7 +1680,7 @@ class FilePeer
     public function getById($id)
     {
         $statement = $this->connection->prepare(
-            'SELECT id, ten, ma_lk, kichthuoc, file_path, processing_status,
+            'SELECT id, ten, ma_lk AS ma_lk, kichthuoc, file_path, processing_status,
                     thongtin_bn, validation_result, id_khoa, da_day_cong, update_at, create_at
              FROM `file` WHERE id = ? LIMIT 1'
         );
@@ -1610,7 +1863,7 @@ class FilePeer
                 throw new RuntimeException('Không thể phục hồi hàng đợi quét lại bị gián đoạn.');
             }
 
-            $sql = "SELECT id, ten, ma_lk, file_path, processing_status, validation_result, id_khoa
+            $sql = "SELECT id, ten, ma_lk AS ma_lk, file_path, processing_status, validation_result, id_khoa
                     FROM `file`
                     WHERE processing_status = 'pending_revalidation'";
             if ($date !== null) $sql .= " AND update_at >= ? AND update_at < ?";
@@ -1810,7 +2063,7 @@ class FilePeer
         $this->connection->begin_transaction();
         try {
             $result = $this->connection->query(
-                'SELECT f.id, f.ten, f.ma_lk, f.file_path, kp.ten AS khoa_name
+                'SELECT f.id, f.ten, f.ma_lk AS ma_lk, f.file_path, kp.ten AS khoa_name
                  FROM `file` f
                  LEFT JOIN `khoa_phong` kp ON kp.ma = f.id_khoa
                  WHERE f.id IN (' . $idList . ') AND f.da_day_cong = 0

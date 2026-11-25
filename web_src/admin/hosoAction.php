@@ -287,15 +287,22 @@ class hosoAction
     {
         $file = $this->filePeer->getByIdForKhoa($id, $khoa);
         if (!$file) throw new RuntimeException('Không tìm thấy hồ sơ thuộc khoa của bạn.');
-        if ((int) $file['da_day_cong'] !== 0) {
-            throw new RuntimeException('Hồ sơ đã đẩy cổng chỉ được xem, không thể xóa.');
-        }
-        if (substr((string) $file['update_at'], 0, 10) !== $date) {
-            throw new RuntimeException('Hồ sơ không nằm trong ngày đã chọn.');
-        }
-
+        $lock = $this->filePeer->acquireImportLock($file['ma_lk']);
         $move = null;
         try {
+            $current = $this->filePeer->getByIdForKhoa($id, $khoa);
+            if (!$current || $current['file_path'] !== $file['file_path']
+                || $current['processing_status'] === 'revalidating') {
+                throw new XmlImportBusyException('Hồ sơ đang xử lý hoặc vừa được cập nhật.');
+            }
+            $file = $current;
+            if ((int) $file['da_day_cong'] !== 0) {
+                throw new RuntimeException('Hồ sơ đã đẩy cổng chỉ được xem, không thể xóa.');
+            }
+            if (substr((string) $file['update_at'], 0, 10) !== $date) {
+                throw new RuntimeException('Hồ sơ không nằm trong ngày đã chọn.');
+            }
+
             $storage = $this->storage();
             $source = $storage->resolveStoredFilePath($file['file_path']);
             $outputPath = $this->filePeer->getKhoaOutputPath($khoa);
@@ -312,6 +319,8 @@ class hosoAction
         } catch (Throwable $e) {
             if ($move !== null) $this->restoreMove($move);
             throw $e;
+        } finally {
+            $this->filePeer->releaseImportLock($lock);
         }
     }
 

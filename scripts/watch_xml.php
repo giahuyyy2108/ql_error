@@ -152,6 +152,7 @@ require $projectRoot . '/web_src/common/TableLookupService.php';
 require $projectRoot . '/web_src/common/BhytLookupService.php';
 require $projectRoot . '/web_src/common/XmlErrorArchiveOrganizer.php';
 require $projectRoot . '/web_src/common/FileStorageService.php';
+require $projectRoot . '/web_src/common/XmlFileRevalidationService.php';
 
 $filePeer = null;
 $validationCallback = null;
@@ -342,10 +343,26 @@ $showProgress = function (array $progress, $path) use ($options) {
     fflush(STDOUT);
 };
 
-$claimTurn = function ($path) use ($processingDir) {
-    $destination = $processingDir . DIRECTORY_SEPARATOR . basename($path);
-    if (file_exists($destination)) return false;
-    return @rename($path, $destination);
+$claimTurn = function ($path) use ($processingDir, $inboxDir) {
+    $name = basename($path);
+    $destination = $processingDir . DIRECTORY_SEPARATOR . $name;
+    $lockDir = dirname($inboxDir) . DIRECTORY_SEPARATOR . 'watcher';
+    if (!is_dir($lockDir) && !@mkdir($lockDir, 0775, true) && !is_dir($lockDir)) return false;
+    $lock = @fopen($lockDir . DIRECTORY_SEPARATOR . 'upload_' . sha1(strtolower($name)) . '.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+        if ($lock) fclose($lock);
+        return false;
+    }
+    try {
+        if (file_exists($destination)) return false;
+        foreach (array('.import.json', '.import.json.tmp') as $suffix) {
+            if (is_file($destination . $suffix) && !@unlink($destination . $suffix)) return false;
+        }
+        return @rename($path, $destination);
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
 };
 
 // -----------------------------------------------------------------------------
@@ -403,22 +420,6 @@ $logValidationErrors = function ($fileName, array $validation) use ($log) {
             'WARNING'
         );
     }
-};
-
-$validationErrorDetail = function (array $validation) {
-    $details = array();
-    foreach ($validation as $validationItem) {
-        $errors = isset($validationItem['errors']) && is_array($validationItem['errors'])
-            ? $validationItem['errors'] : array();
-        foreach ($errors as $error) {
-            if (isset($error['severity']) && $error['severity'] === 'warning') continue;
-            $field = isset($error['field_name']) ? trim((string) $error['field_name']) : '';
-            $message = isset($error['message']) ? trim((string) $error['message']) : 'Lỗi validation';
-            $detail = ($field !== '' ? $field . ': ' : '') . preg_replace('/\s+/', ' ', $message);
-            if (!in_array($detail, $details, true)) $details[] = $detail;
-        }
-    }
-    return empty($details) ? null : implode(PHP_EOL, $details);
 };
 
 $lastCleanup = 0;
@@ -500,217 +501,238 @@ $resetDatabase = function () use (&$importService, $buildImportService) {
 // -----------------------------------------------------------------------------
 
 $process = function ($path) use (
-    &$importService,
-    &$filePeer,
-    $projectRoot,
-    $processedDir,
-    $failedDir,
-    $deletedDir,
-    $archiveDir,
-    $uniqueDestination,
-    $archive,
-    $datedDirectory,
-    $fileStorage,
-    $log,
-    $logValidationErrors,
-    $validationErrorDetail,
-    $resetDatabase
+    &$importService, &$filePeer, $inboxDir, $archiveDir, $uniqueDestination,
+    $fileStorage, $log, $logValidationErrors, $resetDatabase
 ) {
-    $processStartedAt = microtime(true);
-    $datedFailedDir = $datedDirectory($failedDir);
-    // Chỉ cần một đường dẫn tạm có đúng basename để import lấy metadata hàng đợi.
-    // Đường dẫn chính thức được xác định sau import từ id_khoa đã lưu trong DB.
-    $storedPath = $fileStorage->relativeToProject($path);
-    try {
-        $result = $importService->importPath($path, $storedPath);
-    } catch (Throwable $exception) {
-        try {
-            $failureKhoa = 'KHONG_XAC_DINH';
-            $failureOutputPath = null;
-            try {
-                $failureDecoded = XmlFileDecoder::decodeDanhSachHoSoPathWithMetadata($path);
-                $failureXml1 = XmlFileDecoder::extractValuesFromFileType(
-                    $failureDecoded['content'],
-                    'XML1',
-                    array('MA_KHOA')
-                );
-                $resolvedFailureKhoa = $filePeer->resolveRootKhoaCode($failureXml1['MA_KHOA']);
-                if ($resolvedFailureKhoa !== null && $resolvedFailureKhoa !== '') {
-                    $failureKhoa = $resolvedFailureKhoa;
-                    $failureOutputPath = $filePeer->getKhoaOutputPath($failureKhoa);
-                }
-            } catch (Throwable $ignored) {
-            }
-            $failureDirectory = $fileStorage->khoaStatusDateDirectory(
-                $failureKhoa,
-                'failed',
-                null,
-                $failureOutputPath
-            );
-            $failedPath = $archive($path, $failureDirectory);
-            $failureValidation = array(array(
-                'file_type' => 'XML',
-                'error_count' => 1,
-                'errors' => array(array(
-                    'severity' => 'error',
-                    'message' => $exception->getMessage()
-                ))
-            ));
-            $organizedFailure = XmlErrorArchiveOrganizer::organize(
-                $failedPath,
-                $failureDirectory,
-                $failureValidation,
-                true,
-                basename($path)
-            );
-            if (empty($organizedFailure)) {
-                file_put_contents($failedPath . '.error.txt', $exception->getMessage() . PHP_EOL, LOCK_EX);
-            }
-        } catch (Throwable $archiveException) {
-            $log('Không thể lưu file lỗi ' . basename($path) . ': ' . $archiveException->getMessage(), 'ERROR');
-        }
-        $log('File lỗi ' . basename($path) . ': ' . $exception->getMessage()
-            . ' (thời gian ' . number_format(microtime(true) - $processStartedAt, 3) . 's)', 'ERROR');
-        try {
-            $resetDatabase();
-        } catch (Throwable $resetException) {
-            $log('Không thể kết nối lại database: ' . $resetException->getMessage(), 'ERROR');
-        }
+    $startedAt = microtime(true);
+    $lockDir = dirname($inboxDir) . DIRECTORY_SEPARATOR . 'watcher';
+    if (!is_dir($lockDir) && !@mkdir($lockDir, 0775, true) && !is_dir($lockDir)) {
+        $log('Không thể tạo thư mục khóa import.', 'ERROR');
+        return;
+    }
+    $name = basename($path);
+    $nameLock = fopen($lockDir . DIRECTORY_SEPARATOR . 'upload_' . sha1(strtolower($name)) . '.lock', 'c');
+    if ($nameLock === false || !flock($nameLock, LOCK_EX | LOCK_NB)) {
+        if ($nameLock !== false) fclose($nameLock);
         return;
     }
 
+    $importLock = null;
+    $transaction = false;
+    $commitAttempted = false;
+    $finalPath = null;
+    $archivePath = null;
+    $oldPath = null;
+    $journalPath = $path . '.import.json';
+    $reconnect = false;
+    $removeCopy = static function ($copyPath) {
+        if ($copyPath === null) return;
+        if (is_file($copyPath)) @unlink($copyPath);
+        if (is_file($copyPath . '.error.txt')) @unlink($copyPath . '.error.txt');
+    };
+    // Create exclusively so a concurrent import cannot overwrite a copy.
+    $copyFile = static function ($source, $destination) {
+        $input = fopen($source, 'rb');
+        if ($input === false) throw new RuntimeException('Không thể đọc file XML để lưu trữ.');
+        $output = @fopen($destination, 'xb');
+        if ($output === false) {
+            fclose($input);
+            throw new RuntimeException('Không thể tạo bản sao XML: ' . $destination);
+        }
+        try {
+            $bytes = stream_copy_to_stream($input, $output);
+            if ($bytes === false || $bytes !== filesize($source) || !fflush($output)) {
+                throw new RuntimeException('Không thể sao chép đầy đủ file XML.');
+            }
+        } catch (Throwable $exception) {
+            fclose($output);
+            fclose($input);
+            @unlink($destination);
+            throw $exception;
+        }
+        fclose($output);
+        fclose($input);
+    };
+
     try {
-        $isImport = in_array($result['status'], array('imported', 'reimported'), true);
-        $validationFailed = $isImport
-            && isset($result['processing_status']) && $result['processing_status'] === 'failed';
-        $storedFile = $isImport ? $filePeer->getById($result['id']) : false;
-        $idKhoa = $storedFile && !empty($storedFile['id_khoa'])
-            ? (string) $storedFile['id_khoa'] : 'KHONG_XAC_DINH';
-        $khoaOutputPath = $filePeer->getKhoaOutputPath($idKhoa);
-        $datedKhoaDir = $fileStorage->khoaStatusDateDirectory(
-            $idKhoa,
-            $validationFailed ? 'failed' : 'processed',
-            null,
-            $khoaOutputPath
-        );
-        $finalPath = $uniqueDestination($datedKhoaDir, basename($path));
-        if (!rename($path, $finalPath)) {
-            throw new RuntimeException('Không thể chuyển file sang thư mục kết quả.');
-        }
-        if ($isImport) {
-            $finalStoredPath = $fileStorage->relativeToProject($finalPath);
-            $filePeer->updateStorageLocation(
-                $result['id'],
-                $finalStoredPath,
-                $validationFailed ? 'failed' : 'processed'
-            );
-        }
-        // Archive the previous version before placing the new XML in an error
-        // folder. Otherwise a same-name import can replace the previous file.
-        if ($result['status'] === 'reimported' && !empty($result['old_file_path'])) {
-            $absoluteOldPath = preg_match('/^[A-Za-z]:[\\\\\/]/', $result['old_file_path']) === 1
-                || substr($result['old_file_path'], 0, 1) === '\\'
-                || substr($result['old_file_path'], 0, 2) === '//';
-            $oldPath = $absoluteOldPath
-                ? $result['old_file_path']
-                : $projectRoot . DIRECTORY_SEPARATOR
-                    . str_replace('/', DIRECTORY_SEPARATOR, $result['old_file_path']);
-            $resolvedOldPath = realpath($oldPath);
-            if ($resolvedOldPath === false || !is_file($resolvedOldPath)) {
-                $log('Không tìm thấy phiên bản XML cũ tại đường dẫn đã lưu: '
-                    . $result['old_file_path'], 'WARNING');
-            } elseif (strcasecmp(str_replace('\\', '/', $resolvedOldPath), str_replace('\\', '/', $finalPath)) !== 0
-                && strcasecmp(str_replace('\\', '/', $resolvedOldPath), str_replace('\\', '/', $path)) !== 0) {
-                $archiveDateDir = $archiveDir . DIRECTORY_SEPARATOR . date('Ymd');
-                if (!is_dir($archiveDateDir) && !mkdir($archiveDateDir, 0775, true) && !is_dir($archiveDateDir)) {
-                    throw new RuntimeException('Không thể tạo thư mục lưu phiên bản cũ.');
-                }
-                $archiveBase = pathinfo(basename($resolvedOldPath), PATHINFO_FILENAME)
-                    . '_' . date('Ymd_His') . '.xml';
-                $archivedPath = $uniqueDestination($archiveDateDir, $archiveBase);
-                if (!rename($resolvedOldPath, $archivedPath)) {
-                    throw new RuntimeException('Không thể lưu phiên bản XML cũ: ' . $resolvedOldPath);
-                }
-                touch($archivedPath);
-                try {
-                    $filePeer->saveFileHistory(
-                        $result['old_file'],
-                        $archivedPath,
-                        isset($result['upload_username']) ? $result['upload_username'] : null
-                    );
-                } catch (Throwable $exception) {
-                    // If history persistence fails, restore the former XML
-                    // instead of leaving an untracked archived version.
-                    if (!file_exists($resolvedOldPath) && !@rename($archivedPath, $resolvedOldPath)) {
-                        $log('Không thể khôi phục phiên bản XML cũ: ' . $archivedPath, 'ERROR');
-                    }
-                    throw $exception;
-                }
-                $oldErrorPath = $resolvedOldPath . '.error.txt';
-                if (is_file($oldErrorPath)) {
-                    $archivedErrorPath = $archivedPath . '.error.txt';
-                    if (rename($oldErrorPath, $archivedErrorPath)) {
-                        touch($archivedErrorPath);
-                    }
-                }
+        $metadata = $filePeer->getUploadQueueMetadata($name);
+        try {
+            $size = filesize($path);
+            if ($size === false || $size <= 0 || $size > 5242880) {
+                throw new RuntimeException('File XML phải có dung lượng từ 1 byte đến 5 MB.');
             }
-        }
-        $errorCount = 0;
-        $currentErrorDetail = null;
-        if ($validationFailed) {
-            foreach ($result['validation'] as $validationItem) {
-                $errorCount += isset($validationItem['error_count']) ? (int) $validationItem['error_count'] : 0;
-            }
-            file_put_contents(
-                $finalPath . '.error.txt',
-                'Validation failed with ' . $errorCount . ' error(s).' . PHP_EOL,
-                LOCK_EX
-            );
-            $organizedPaths = XmlErrorArchiveOrganizer::organize(
-                $finalPath,
-                $datedKhoaDir,
-                $result['validation'],
-                true,
-                $result['name']
-            );
-            if (!empty($organizedPaths)) {
-                $finalPath = $organizedPaths[0];
-                $finalStoredPath = $fileStorage->relativeToProject($finalPath);
-                $filePeer->updateStorageLocation($result['id'], $finalStoredPath, 'failed');
-            }
-            $currentErrorDetail = $validationErrorDetail($result['validation']);
+            $decoded = XmlFileDecoder::decodeDanhSachHoSoPathWithMetadata($path);
+            $maLk = XmlFileDecoder::extractMaLk($decoded['content']);
+        } catch (Throwable $exception) {
+            throw new XmlImportRejectedException($exception->getMessage(), 0, $exception);
         }
 
+        $importLock = $filePeer->acquireImportLock($maLk);
+        // The input remains in processing until the database commit succeeds.
+        // Recover an interrupted commit through the audit row in that transaction.
+        if (is_file($journalPath)) {
+            $journal = json_decode(file_get_contents($journalPath), true);
+            if (!is_array($journal) || !isset($journal['audit_id'], $journal['new_path'])
+                || ($journal['ma_lk'] ?? null) !== $maLk) {
+                throw new RuntimeException('Nhật ký khôi phục import XML không hợp lệ.');
+            }
+            $inputHash = hash_file('sha256', $path);
+            if ($inputHash === false) throw new RuntimeException('Không thể xác định mã hash XML.');
+            if (($journal['input_hash'] ?? null) === $inputHash
+                && $filePeer->hasImportAudit($journal['audit_id'], $maLk, $journal['new_path'])) {
+                if (!@unlink($path)) throw new RuntimeException('Không thể dọn file import đã hoàn tất.');
+                @unlink($journalPath);
+                return;
+            }
+            // Copies from an interrupted, rolled-back transaction can be
+            // reviewed later. Never remove a potentially referenced XML.
+            @unlink($journalPath);
+        }
+
+        $filePeer->beginImportTransaction();
+        $transaction = true;
+        $existing = $filePeer->getByMaLk($maLk, true);
+        if ($existing && $existing['processing_status'] === 'revalidating') {
+            throw new XmlImportBusyException('Hồ sơ đang được quét lại.');
+        }
+        $xml1 = XmlFileDecoder::extractValuesFromFileType($decoded['content'], 'XML1', array('MA_KHOA'));
+        $idKhoa = $filePeer->resolveRootKhoaCode($xml1['MA_KHOA']);
+        $filePeer->assertImportKhoa($metadata['username'], $idKhoa, $existing);
+
+        // Keep the old XML and its error report in place until commit.
+        if ($existing) {
+            $oldPath = $fileStorage->resolveStoredFilePath($existing['file_path']);
+            if (strcasecmp($oldPath, $path) === 0) {
+                throw new RuntimeException('Hồ sơ cũ đang trỏ tới file xử lý tạm, cần kiểm tra lưu trữ.');
+            }
+            $archiveDirectory = $fileStorage->datedDirectory($archiveDir);
+            $archiveName = pathinfo(basename($oldPath), PATHINFO_FILENAME) . '_' . date('Ymd_His') . '.xml';
+            $destination = $uniqueDestination($archiveDirectory, $archiveName);
+            $copyFile($oldPath, $destination);
+            $archivePath = $destination;
+            if (is_file($oldPath . '.error.txt')) {
+                $copyFile($oldPath . '.error.txt', $archivePath . '.error.txt');
+            }
+        }
+
+        $result = $importService->importContent(
+            $name, null, $size, $fileStorage->relativeToProject($path), $decoded
+        );
+        unset($decoded);
+        $validation = is_array($result['validation']) ? $result['validation'] : array();
+        $status = $result['processing_status'];
+        $idKhoa = !empty($result['id_khoa']) ? (string) $result['id_khoa'] : 'KHONG_XAC_DINH';
+        $directory = $fileStorage->khoaStatusDateDirectory(
+            $idKhoa, $status, null, $filePeer->getKhoaOutputPath($idKhoa)
+        );
+        $destination = $uniqueDestination($directory, $name);
+        $copyFile($path, $destination);
+        $finalPath = $destination;
+        if ($status === 'failed') {
+            $organized = XmlErrorArchiveOrganizer::organize($finalPath, $directory, $validation, true, $name);
+            if (!empty($organized)) $finalPath = $organized[0];
+        }
+        $finalStoredPath = $fileStorage->relativeToProject($finalPath);
+        $filePeer->updateStorageLocation($result['id'], $finalStoredPath, $status);
+        if ($existing) {
+            $filePeer->saveFileHistory($existing, $archivePath, $result['upload_username']);
+        }
         $khoa = $filePeer->getKhoaByCode($idKhoa);
-        $filePeer->saveAuditLog(
-            $result['id'],
-            $result['ma_lk'],
-            $result['name'],
-            $result['status'] === 'reimported' ? 'UPDATE' : 'CREATE',
-            $result['status'] === 'reimported' ? $result['old_file_path'] : null,
-            $finalStoredPath,
-            $currentErrorDetail,
-            isset($result['upload_username']) ? $result['upload_username'] : null,
-            $khoa ? $khoa['ten'] : null
+        $auditId = $filePeer->saveAuditLog(
+            $result['id'], $maLk, $name, $existing ? 'UPDATE' : 'CREATE',
+            $existing ? $existing['file_path'] : null, $finalStoredPath,
+            $status === 'failed' ? XmlFileRevalidationService::errorDetail($validation) : null,
+            $result['upload_username'], $khoa ? $khoa['ten'] : null
         );
-
-        if ($validationFailed) {
-            $log('File không đạt validation (' . $errorCount . ' lỗi): ' . $result['name']
-                . ' (thời gian ' . number_format(microtime(true) - $processStartedAt, 3) . 's)', 'WARNING');
-            $logValidationErrors($result['name'], $result['validation']);
-            return;
+        $inputHash = hash_file('sha256', $path);
+        if ($inputHash === false) throw new RuntimeException('Không thể xác định mã hash XML.');
+        $journal = json_encode(array(
+            'audit_id' => $auditId, 'ma_lk' => $maLk, 'new_path' => $finalStoredPath,
+            'input_hash' => $inputHash
+        ), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($journal === false || file_put_contents($journalPath . '.tmp', $journal, LOCK_EX) !== strlen($journal)
+            || !rename($journalPath . '.tmp', $journalPath)) {
+            throw new RuntimeException('Không thể lưu nhật ký khôi phục import.');
         }
-        if ($result['status'] === 'reimported') {
-            $log('Đã import và quét lại MA_LK ' . $result['ma_lk'] . ': ' . $result['name']
-                . ' (thời gian ' . number_format(microtime(true) - $processStartedAt, 3) . 's)');
+
+        $commitAttempted = true;
+        $filePeer->commitImportTransaction();
+        $transaction = false;
+        if ($oldPath !== null) {
+            $removeCopy($oldPath);
+            if (is_file($oldPath)) $log('Chưa thể dọn phiên bản XML cũ đã lưu lịch sử: ' . $oldPath, 'WARNING');
+        }
+        if (!@unlink($path)) throw new RuntimeException('Không thể dọn file import đã hoàn tất.');
+        @unlink($journalPath);
+
+        $elapsed = number_format(microtime(true) - $startedAt, 3);
+        if ($status === 'failed') {
+            $log('File không đạt validation: ' . $name . ' (' . $elapsed . 's)', 'WARNING');
+            $logValidationErrors($name, $validation);
         } else {
-            $log('Đã nhập ' . $result['name'] . ' (MA_LK ' . $result['ma_lk'] . ')'
-                . ' trong ' . number_format(microtime(true) - $processStartedAt, 3) . 's.');
+            $log(($existing ? 'Đã import và quét lại MA_LK ' : 'Đã nhập MA_LK ')
+                . $maLk . ': ' . $name . ' (' . $elapsed . 's).');
         }
     } catch (Throwable $exception) {
-        // Keep the imported file in processing. On restart it is detected as a
-        // duplicate and archiving is retried without inserting another record.
-        $log('Đã nhập dữ liệu nhưng chưa thể lưu trữ file ' . basename($path) . ': ' . $exception->getMessage(), 'ERROR');
+        if ($transaction) {
+            try {
+                $filePeer->rollbackImportTransaction();
+            } catch (Throwable $rollbackError) {
+                $commitAttempted = true;
+                $log('Không thể rollback import: ' . $rollbackError->getMessage(), 'ERROR');
+                $reconnect = true;
+            }
+        }
+        if (!$commitAttempted) {
+            $removeCopy($finalPath);
+            $removeCopy($archivePath);
+            if (is_file($journalPath . '.tmp')) @unlink($journalPath . '.tmp');
+        }
+        if ($exception instanceof XmlImportBusyException) return;
+        if ($exception instanceof XmlImportRejectedException && !$commitAttempted) {
+            try {
+                $failureKhoa = !empty($metadata['id_khoa']) ? $metadata['id_khoa'] : 'KHONG_XAC_DINH';
+                $failureDirectory = $fileStorage->khoaStatusDateDirectory(
+                    $failureKhoa, 'failed', null, $filePeer->getKhoaOutputPath($failureKhoa)
+                );
+                $failedPath = $uniqueDestination($failureDirectory, $name);
+                $errorReport = $exception->getMessage() . PHP_EOL;
+                $reportPath = $failedPath . '.error.txt';
+                if (file_put_contents($reportPath, $errorReport, LOCK_EX) !== strlen($errorReport)) {
+                    @unlink($reportPath);
+                    throw new RuntimeException('Không thể lưu lý do từ chối XML.');
+                }
+                if (!rename($path, $failedPath)) {
+                    @unlink($reportPath);
+                    throw new RuntimeException('Không thể chuyển file bị từ chối.');
+                }
+                $filePeer->removeUploadQueue($name);
+            } catch (Throwable $failure) {
+                $log('Không thể lưu file bị từ chối: ' . $failure->getMessage(), 'ERROR');
+                $reconnect = true;
+            }
+        } else {
+            $reconnect = true;
+        }
+        $log('Import XML ' . $name . ': ' . $exception->getMessage(), 'ERROR');
+    } finally {
+        if ($importLock !== null) {
+            try {
+                $filePeer->releaseImportLock($importLock);
+            } catch (Throwable $exception) {
+                $reconnect = true;
+                $log('Không thể giải phóng khóa import: ' . $exception->getMessage(), 'ERROR');
+            }
+        }
+        flock($nameLock, LOCK_UN);
+        fclose($nameLock);
+        if ($reconnect) {
+            try {
+                $resetDatabase();
+            } catch (Throwable $exception) {
+                $log('Không thể kết nối lại database: ' . $exception->getMessage(), 'ERROR');
+            }
+        }
     }
 };
 
@@ -719,23 +741,9 @@ $process = function ($path) use (
 // -----------------------------------------------------------------------------
 
 $revalidatePending = function () use (
-    &$filePeer,
-    &$validationCallback,
-    $projectRoot,
-    $inboxDir,
-    $processingDir,
-    $processedDir,
-    $failedDir,
-    $uniqueDestination,
-    $datedDirectory,
-    $fileStorage,
-    $log,
-    $logValidationErrors,
-    $resetDatabase
+    &$filePeer, &$validationCallback, $fileStorage, $log, $logValidationErrors, $resetDatabase
 ) {
     try {
-        // Revalidation is shared by every watcher and the web UI. If another
-        // process owns the queue mutex, skip this cycle and try again later.
         $pendingFiles = $filePeer->claimPendingRevalidation(1, null, null, 0);
     } catch (RevalidationQueueBusyException $exception) {
         return;
@@ -748,101 +756,17 @@ $revalidatePending = function () use (
         return;
     }
     foreach ($pendingFiles as $file) {
-        $currentStoredPath = $file['file_path'];
-        $workingPath = null;
-        $lastPhysicalPath = null;
         try {
-            $source = $fileStorage->resolveStoredFilePath($currentStoredPath);
-            $lastPhysicalPath = $source;
-
-            $workingPath = $uniqueDestination($processingDir, basename($source));
-            if (!function_exists('link') || !@link($source, $workingPath)) {
-                $workingPath = null;
-            }
-
-            $content = file_get_contents($source);
-            if ($content === false) {
-                throw new RuntimeException('Không thể đọc file XML để quét lại.');
-            }
-            $decoded = XmlFileDecoder::decodeDanhSachHoSo($content);
-            $validation = call_user_func($validationCallback, $decoded);
-            $errorCount = 0;
-            foreach ($validation as $validationItem) {
-                $errorCount += isset($validationItem['error_count'])
-                    ? (int) $validationItem['error_count'] : 0;
-            }
-            $newStatus = $errorCount > 0 ? 'failed' : 'processed';
-            $revalidateKhoa = !empty($file['id_khoa'])
-                ? (string) $file['id_khoa'] : 'KHONG_XAC_DINH';
-            $revalidateOutputPath = $filePeer->getKhoaOutputPath($revalidateKhoa);
-            $targetDirectory = $fileStorage->khoaStatusDateDirectory(
-                $revalidateKhoa,
-                $newStatus,
-                null,
-                $revalidateOutputPath
-            );
-            $finalPath = $source;
-            if (strcasecmp(dirname($source), $targetDirectory) !== 0) {
-                $finalPath = $uniqueDestination($targetDirectory, basename($source));
-                if (!rename($source, $finalPath)) {
-                    throw new RuntimeException('Không thể chuyển file sau khi quét lại.');
-                }
-                $lastPhysicalPath = $finalPath;
-            }
-
-            $oldErrorPath = $source . '.error.txt';
-            $newErrorPath = $finalPath . '.error.txt';
-            if ($newStatus === 'failed') {
-                if ($oldErrorPath !== $newErrorPath && is_file($oldErrorPath)) {
-                    @rename($oldErrorPath, $newErrorPath);
-                }
-                file_put_contents(
-                    $newErrorPath,
-                    'Validation failed with ' . $errorCount . ' error(s).' . PHP_EOL,
-                    LOCK_EX
-                );
-                $organizedPaths = XmlErrorArchiveOrganizer::organize(
-                    $finalPath,
-                    $targetDirectory,
-                    $validation,
-                    true,
-                    $file['ten']
-                );
-                if (!empty($organizedPaths)) {
-                    $finalPath = $organizedPaths[0];
-                    $lastPhysicalPath = $finalPath;
-                }
-            } else {
-                if (is_file($oldErrorPath)) @unlink($oldErrorPath);
-                if ($newErrorPath !== $oldErrorPath && is_file($newErrorPath)) @unlink($newErrorPath);
-            }
-
-            $finalStoredPath = $fileStorage->relativeToProject($finalPath);
-            $filePeer->updateValidationResult($file['id'], $validation);
-            $filePeer->updateStorageLocation($file['id'], $finalStoredPath, $newStatus);
-            $log('Đã quét lại ' . $file['ten'] . ': ' . $newStatus . ' (' . $errorCount . ' lỗi).');
-            if ($errorCount > 0) $logValidationErrors($file['ten'], $validation);
+            $result = XmlFileRevalidationService::run($filePeer, $fileStorage, $file, $validationCallback);
+            $log('Đã quét lại ' . $file['ten'] . ': ' . $result['status'] . ' (' . $result['error_count'] . ' lỗi).');
+            if ($result['error_count'] > 0) $logValidationErrors($file['ten'], $result['validation']);
+        } catch (XmlImportBusyException $exception) {
+            continue;
         } catch (Throwable $exception) {
-            try {
-                // A failed DB update must not restore a path whose XML has
-                // already been moved to another directory.
-                if ($lastPhysicalPath !== null && is_file($lastPhysicalPath)) {
-                    $filePeer->updateStorageLocation(
-                        $file['id'],
-                        $fileStorage->relativeToProject($lastPhysicalPath),
-                        'failed'
-                    );
-                }
-            } catch (Throwable $ignored) {
-            }
             $log('Quét lại thất bại ' . $file['ten'] . ': ' . $exception->getMessage(), 'ERROR');
             try {
                 $resetDatabase();
             } catch (Throwable $ignored) {
-            }
-        } finally {
-            if ($workingPath !== null && is_file($workingPath)) {
-                @unlink($workingPath);
             }
         }
     }

@@ -39,21 +39,31 @@ class XmlErrorArchiveOrganizer
             // A previous import may still be referenced by file_history or by
             // another worker. Never remove or overwrite it on a name collision.
             $destination = self::uniqueDestination($directory, $archiveName, $canonicalSource);
-            if ($moveSource && empty($created)) {
-                if (!self::samePath($sourcePath, $destination) && !rename($sourcePath, $destination)) {
-                    throw new RuntimeException('Không thể chuyển file vào thư mục lỗi: ' . $directory);
-                }
-                $canonicalSource = $destination;
-                $oldReport = $sourcePath . '.error.txt';
-                if (!self::samePath($sourcePath, $destination) && is_file($oldReport)) {
-                    @rename($oldReport, $destination . '.error.txt');
-                }
-            } elseif (!self::samePath($canonicalSource, $destination)
-                && !self::linkOrCopy($canonicalSource, $destination)) {
+            $samePath = self::samePath($canonicalSource, $destination);
+            if (!$samePath && !self::linkOrCopy($canonicalSource, $destination)) {
                 throw new RuntimeException('Không thể tạo bản phân loại file trong thư mục lỗi: ' . $directory);
             }
             $details = array_merge(array('File gốc: ' . $archiveName, ''), $allDetails);
-            file_put_contents($destination . '.error.txt', implode(PHP_EOL, $details) . PHP_EOL, LOCK_EX);
+            $report = implode(PHP_EOL, $details) . PHP_EOL;
+            $temporaryReport = $destination . '.error.' . uniqid() . '.tmp';
+            $reportPath = $destination . '.error.txt';
+            try {
+                if (file_put_contents($temporaryReport, $report, LOCK_EX) !== strlen($report)
+                    || !rename($temporaryReport, $reportPath)) {
+                    throw new RuntimeException('Không thể lưu báo cáo lỗi XML.');
+                }
+                if ($moveSource && !$samePath) {
+                    if (!unlink($sourcePath)) throw new RuntimeException('Không thể dọn XML nguồn sau phân loại.');
+                    if (is_file($sourcePath . '.error.txt')) @unlink($sourcePath . '.error.txt');
+                }
+            } catch (Throwable $exception) {
+                if (is_file($temporaryReport)) @unlink($temporaryReport);
+                if (!$samePath) {
+                    @unlink($destination);
+                    if (is_file($reportPath)) @unlink($reportPath);
+                }
+                throw $exception;
+            }
             $created[] = $destination;
 
             // A file is archived under the first matching error directory only.
@@ -70,7 +80,21 @@ class XmlErrorArchiveOrganizer
         if (function_exists('link') && @link($source, $destination)) {
             return true;
         }
-        return copy($source, $destination);
+        $input = fopen($source, 'rb');
+        if (!$input) return false;
+        $output = @fopen($destination, 'xb');
+        if (!$output) {
+            fclose($input);
+            return false;
+        }
+        try {
+            $ok = stream_copy_to_stream($input, $output) === filesize($source) && fflush($output);
+        } finally {
+            fclose($input);
+            fclose($output);
+        }
+        if (!$ok) @unlink($destination);
+        return $ok;
     }
 
     private static function samePath($first, $second)
@@ -81,7 +105,7 @@ class XmlErrorArchiveOrganizer
     private static function uniqueDestination($directory, $fileName, $sourcePath)
     {
         $destination = $directory . DIRECTORY_SEPARATOR . $fileName;
-        if (!file_exists($destination) || self::samePath($destination, $sourcePath)) {
+        if ((!file_exists($destination) && !file_exists($destination . '.error.txt')) || self::samePath($destination, $sourcePath)) {
             return $destination;
         }
 
@@ -91,7 +115,7 @@ class XmlErrorArchiveOrganizer
             $suffix = date('Ymd_His') . '_' . uniqid();
             $destination = $directory . DIRECTORY_SEPARATOR . $base . '_' . $suffix
                 . ($extension !== '' ? '.' . $extension : '');
-        } while (file_exists($destination));
+        } while (file_exists($destination) || file_exists($destination . '.error.txt'));
         return $destination;
     }
 
@@ -99,10 +123,12 @@ class XmlErrorArchiveOrganizer
     {
         $groups = array();
         foreach ($validation as $item) {
+            $hasError = false;
             $fileType = isset($item['file_type']) && trim((string) $item['file_type']) !== ''
                 ? trim((string) $item['file_type']) : 'XML';
             foreach (isset($item['errors']) && is_array($item['errors']) ? $item['errors'] : array() as $error) {
                 if (isset($error['severity']) && $error['severity'] === 'warning') continue;
+                $hasError = true;
                 $message = isset($error['message']) ? trim((string) $error['message']) : 'Lỗi kiểm tra dữ liệu';
                 $errorName = $message;
                 $ruleId = isset($error['rule_id']) ? (string) $error['rule_id'] : '-';
@@ -126,6 +152,11 @@ class XmlErrorArchiveOrganizer
                     ? preg_replace('/\s+/', ' ', (string) $error['value']) : '(trống)';
                 $groups[$key]['details'][] = ($path !== '' ? $path : '(không có đường dẫn)')
                     . ' | value=' . $actualValue . ' | ' . $message;
+            }
+            if (!$hasError && !empty($item['error_count'])) {
+                $groups[] = array('count' => (int) $item['error_count'], 'file_type' => $fileType,
+                    'rule_id' => '-', 'rule_type' => 'UNKNOWN', 'rule_value' => '',
+                    'error_name' => 'Lỗi kiểm tra dữ liệu', 'details' => array());
             }
         }
         return array_values($groups);

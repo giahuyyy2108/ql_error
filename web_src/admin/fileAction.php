@@ -12,6 +12,7 @@ require_once __DIR__ . '/../common/TableLookupService.php';
 require_once __DIR__ . '/../common/BhytLookupService.php';
 require_once __DIR__ . '/../common/XmlErrorArchiveOrganizer.php';
 require_once __DIR__ . '/../common/FileStorageService.php';
+require_once __DIR__ . '/../common/XmlFileRevalidationService.php';
 require_once __DIR__ . '/../common/UploadQueueService.php';
 require_once __DIR__ . '/../common/PortalService.php';
 require_once __DIR__ . '/../bean/HeThongPeer.php';
@@ -464,8 +465,9 @@ class fileAction
             foreach ($files as $file) {
                 try {
                     $this->revalidateQueuedFile($file);
+                } catch (XmlImportBusyException $exception) {
+                    continue;
                 } catch (Throwable $exception) {
-                    $this->filePeer->updateStorageLocation($file['id'], $file['file_path'], 'failed');
                     $errors[] = $file['ten'] . ': ' . $exception->getMessage();
                 }
             }
@@ -567,78 +569,30 @@ class fileAction
 
     private function revalidateQueuedFile(array $file)
     {
-        $storedPath = $this->resolveStoredFilePath($file['file_path']);
-        $content = file_get_contents($storedPath);
-        if ($content === false) {
-            throw new RuntimeException('Không thể đọc file XML để quét lại.');
-        }
-
-        $decodedContent = XmlFileDecoder::decodeDanhSachHoSo($content);
-        $validation = call_user_func($this->createValidationCallback(), $decodedContent);
-        $newStatus = $this->validationHasErrors($validation) ? 'failed' : 'processed';
-
-        $idKhoa = !empty($file['id_khoa']) ? (string) $file['id_khoa'] : 'KHONG_XAC_DINH';
-        $khoaOutputPath = $this->filePeer->getKhoaOutputPath($idKhoa);
-        $targetDirectory = $this->fileStorage->khoaStatusDateDirectory(
-            $idKhoa,
-            $newStatus,
-            null,
-            $khoaOutputPath
+        return XmlFileRevalidationService::run(
+            $this->filePeer, $this->fileStorage, $file, $this->createValidationCallback(), $this->currentUsername()
         );
-        $currentDirectory = realpath(dirname($storedPath));
-        $resolvedTarget = realpath($targetDirectory);
-        $newPath = $file['file_path'];
-        if ($currentDirectory === false || $resolvedTarget === false
-            || strcasecmp($currentDirectory, $resolvedTarget) !== 0) {
-            $newPath = $this->moveValidatedFile(
-                $storedPath,
-                $newStatus,
-                $validation,
-                isset($file['id_khoa']) ? $file['id_khoa'] : null,
-                $khoaOutputPath
-            );
-        } else {
-            $newPath = $this->fileStorage->relativeToProject($storedPath);
-            $errorPath = $storedPath . '.error.txt';
-            if ($newStatus === 'failed') {
-                $errorCount = 0;
-                foreach ($validation as $result) {
-                    $errorCount += isset($result['error_count']) ? (int) $result['error_count'] : 0;
-                }
-                file_put_contents($errorPath, 'Validation failed with ' . $errorCount . ' error(s).' . PHP_EOL, LOCK_EX);
-            } elseif (is_file($errorPath)) {
-                @unlink($errorPath);
-            }
-        }
-
-        $this->filePeer->updateValidationResult($file['id'], $validation);
-        if ($newStatus === 'failed') {
-            $absoluteFinalPath = $this->resolveStoredFilePath($newPath);
-            $organized = XmlErrorArchiveOrganizer::organize(
-                $absoluteFinalPath,
-                dirname($absoluteFinalPath),
-                $validation,
-                true,
-                $file['ten']
-            );
-            if (!empty($organized)) {
-                $newPath = $this->fileStorage->relativeToProject($organized[0]);
-            }
-        }
-        $this->filePeer->updateStorageLocation($file['id'], $newPath, $newStatus);
     }
 
     private function deleteFiles(array $ids)
     {
         $moves = array();
         $deletedPaths = array();
+        $locks = array();
         try {
             $files = array();
-            foreach ($ids as $id) {
+            foreach (array_unique(array_map('intval', $ids)) as $id) {
                 $file = $this->filePeer->getById((int) $id);
                 if ($file === false) {
                     continue;
                 }
+                $locks[] = $this->filePeer->acquireImportLock($file['ma_lk']);
+                $current = $this->filePeer->getById((int) $id);
+                if (!$current || $current['file_path'] !== $file['file_path']
+                    || $current['processing_status'] === 'revalidating') {
+                    throw new XmlImportBusyException('Hồ sơ đang xử lý hoặc vừa được cập nhật.');
+                }
+                $file = $current;
                 if (!empty($file['da_day_cong'])) {
                     throw new RuntimeException('File đã đẩy cổng chỉ được xem, không thể xóa.');
                 }
@@ -664,7 +618,7 @@ class fileAction
                 $deletedPaths
             );
             return $deleted;
-        } catch (RuntimeException $exception) {
+        } catch (Throwable $exception) {
             foreach (array_reverse($moves) as $move) {
                 if (is_file($move['destination']) && !file_exists($move['source'])) {
                     @rename($move['destination'], $move['source']);
@@ -674,6 +628,8 @@ class fileAction
                 }
             }
             throw $exception;
+        } finally {
+            foreach (array_reverse($locks) as $lock) $this->filePeer->releaseImportLock($lock);
         }
     }
 
@@ -702,33 +658,6 @@ class fileAction
                 $tableLookupService
             );
         };
-    }
-
-    private function validationHasErrors(array $validation)
-    {
-        foreach ($validation as $result) {
-            if (isset($result['error_count']) && (int) $result['error_count'] > 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private function moveValidatedFile(
-        $source,
-        $status,
-        array $validation,
-        $idKhoa = null,
-        $configuredOutputPath = null
-    )
-    {
-        return $this->fileStorage->moveValidatedFile(
-            $source,
-            $status,
-            $validation,
-            $idKhoa,
-            $configuredOutputPath
-        );
     }
 
     private function resolveStoredFilePath($filePath)

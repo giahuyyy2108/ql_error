@@ -667,23 +667,25 @@
 
     // Xuất báo cáo tổng hợp: mỗi loại lỗi được đặt trên một sheet riêng.
     function exportErrorReportSheets(rows, fileSummaries, filename) {
-        var evaluation = { total: 0, fixed: 0, unfixed: 0 };
+        var evaluation = { total: 0, fixed: 0, unfixed: 0, retry: 0 };
         (fileSummaries || []).forEach(function (file) {
             evaluation.total++;
             var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
             if (status === 'DA_SUA') evaluation.fixed++;
             if (status === 'CHUA_SUA') evaluation.unfixed++;
+            if (status === 'SUA_CHUA_DAT') evaluation.retry++;
         });
-        var evaluatedTotal = evaluation.fixed + evaluation.unfixed;
+        var evaluatedTotal = evaluation.fixed + evaluation.unfixed + evaluation.retry;
         var completionRate = evaluatedTotal ? (evaluation.fixed * 100 / evaluatedTotal).toFixed(1) + '%' : '100%';
         var evaluationRows = [
             { data: { 'CHỈ TIÊU': 'TỔNG FILE', 'GIÁ TRỊ': evaluation.total }, styles: {} },
             { data: { 'CHỈ TIÊU': 'ĐÃ SỬA', 'GIÁ TRỊ': evaluation.fixed }, styles: { 'GIÁ TRỊ': 4 } },
             { data: { 'CHỈ TIÊU': 'CHƯA SỬA', 'GIÁ TRỊ': evaluation.unfixed }, styles: { 'GIÁ TRỊ': evaluation.unfixed ? 2 : 4 } },
+            { data: { 'CHỈ TIÊU': 'SỬA CHƯA ĐẠT', 'GIÁ TRỊ': evaluation.retry }, styles: { 'GIÁ TRỊ': evaluation.retry ? 2 : 4 } },
             { data: { 'CHỈ TIÊU': 'TỶ LỆ HOÀN THÀNH', 'GIÁ TRỊ': completionRate }, styles: {} },
-            { data: { 'CHỈ TIÊU': 'KẾT LUẬN', 'GIÁ TRỊ': evaluation.unfixed
-                ? 'CÒN ' + evaluation.unfixed + ' FILE CHƯA SỬA'
-                : 'ĐÃ HOÀN TẤT' }, styles: { 'GIÁ TRỊ': evaluation.unfixed ? 2 : 4 } }
+            { data: { 'CHỈ TIÊU': 'KẾT LUẬN', 'GIÁ TRỊ': (evaluation.unfixed + evaluation.retry)
+                ? 'CÒN ' + (evaluation.unfixed + evaluation.retry) + ' FILE CẦN SỬA'
+                : 'ĐÃ HOÀN TẤT' }, styles: { 'GIÁ TRỊ': (evaluation.unfixed + evaluation.retry) ? 2 : 4 } }
         ];
         var grouped = {}, order = [];
         (rows || []).forEach(function (row, index) {
@@ -725,7 +727,7 @@
                 STT: index + 1, 'MÃ BN': file.ma_bn, 'MÃ THẺ BHYT': file.ma_the_bhyt,
                 'ĐIỀU TRỊ TỪ': file.ngay_vao, 'ĐIỀU TRỊ ĐẾN': file.ngay_ra,
                 'SỐ LƯỢNG LỖI': file.count, 'TÊN TRƯỜNG': file.error_fields || '', 'SỐ TIỀN': file.total_amount,
-                'TRẠNG THÁI SỬA': file.correction_status === 'CHUA_SUA' ? 'CHƯA SỬA' : (file.correction_status === 'DA_SUA' ? 'ĐÃ SỬA' : 'KHÔNG LỖI'),
+                'TRẠNG THÁI SỬA': ({ CHUA_SUA: 'CHƯA SỬA', SUA_CHUA_DAT: 'SỬA CHƯA ĐẠT', DA_SUA: 'ĐÃ SỬA', KHONG_LOI: 'KHÔNG LỖI' }[file.correction_status] || (file.count > 0 ? 'CHƯA SỬA' : 'KHÔNG LỖI')),
                 'MÃ LIÊN KẾT': file.ma_lk
             }, styles: file.count > 0 ? { 'SỐ LƯỢNG LỖI': 2 } : {} };
         });

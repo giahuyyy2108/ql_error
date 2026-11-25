@@ -37,7 +37,7 @@ class UploadQueueService
 
         $destination = $this->queueDirectory . DIRECTORY_SEPARATOR . basename($fileName);
         $lockPath = $this->lockDirectory . DIRECTORY_SEPARATOR
-            . 'upload_' . sha1(basename($fileName)) . '.lock';
+            . 'upload_' . sha1(strtolower(basename($fileName))) . '.lock';
         $lock = fopen($lockPath, 'c');
         if ($lock === false || !flock($lock, LOCK_EX)) {
             if ($lock !== false) fclose($lock);
@@ -47,11 +47,13 @@ class UploadQueueService
         $stagingPath = null;
         $metadataSaved = false;
         try {
-            $deadline = microtime(true) + 30;
-            while (file_exists($destination) && microtime(true) < $deadline) {
-                usleep(100000);
+            $processing = glob($this->queueDirectory . DIRECTORY_SEPARATOR . 'processing'
+                . DIRECTORY_SEPARATOR . 'worker-*', GLOB_ONLYDIR) ?: array();
+            $active = file_exists($destination);
+            foreach ($processing as $directory) {
+                if (file_exists($directory . DIRECTORY_SEPARATOR . basename($fileName))) $active = true;
             }
-            if (file_exists($destination)) {
+            if ($active) {
                 throw new RuntimeException('File cùng tên đang được xử lý, vui lòng thử lại sau.');
             }
 

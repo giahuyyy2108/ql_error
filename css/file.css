@@ -968,7 +968,7 @@
 .report-page .form-control { height:32px; padding:5px 9px; font-size:13px; }
 .report-page label { margin-bottom:4px; font-size:13px; }
 .report-page .report-filter-row label { color:#52606d; font-weight:600; }
-.report-file-statistics { grid-template-columns:repeat(3, minmax(150px, 1fr)); }
+.report-file-statistics { grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); }
 .report-page .report-actions { padding-top:0; display:flex; align-items:flex-end; }
 .report-page .report-actions .btn { width:100%; min-height:34px; margin-bottom:0; }
 .report-page .report-chart-card .report-actions { margin-left:auto; }

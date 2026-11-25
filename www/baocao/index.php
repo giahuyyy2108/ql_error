@@ -83,6 +83,14 @@
                     <i class="fa fa-exclamation-triangle" aria-hidden="true"></i>
                     <div><strong id="report-stat-unfixed">0</strong><span>Chưa sửa</span></div>
                 </div>
+                <div class="file-stat-card file-stat-warning">
+                    <i class="fa fa-repeat" aria-hidden="true"></i>
+                    <div><strong id="report-stat-retry">0</strong><span>Sửa chưa đạt</span></div>
+                </div>
+                <div class="file-stat-card file-stat-success">
+                    <i class="fa fa-check" aria-hidden="true"></i>
+                    <div><strong id="report-stat-valid">0</strong><span>Không lỗi</span></div>
+                </div>
             </div>
         </section>
 
