@@ -1,0 +1,151 @@
+/* Shared DataTables pagination, loaded after the Bootstrap and theme styles. */
+.dataTables_paginate {
+    max-width: 100%;
+    width: auto;
+    height: auto;
+    line-height: normal;
+    padding-top: 6px;
+    white-space: normal;
+}
+
+.dataTables_paginate ul.pagination {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    margin: 0;
+    vertical-align: middle;
+    white-space: normal;
+}
+
+.dataTables_paginate .pagination > li {
+    display: block;
+}
+
+/* Override the legacy theme's forced gray background and padding. */
+.dataTables_paginate .pagination > li > a,
+.dataTables_paginate a.paginate_button,
+.dataTables_paginate a.paginate_active {
+    display: inline-flex;
+    float: none;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-width: 32px;
+    min-height: 32px;
+    margin: 0;
+    padding: 5px 9px !important;
+    border: 1px solid #cbd5e1 !important;
+    border-radius: 5px;
+    background: #fff !important;
+    color: #2a3f54;
+    font-size: 13px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 20px;
+    text-align: center;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background-color .15s ease, border-color .15s ease, color .15s ease;
+}
+
+.dataTables_paginate .pagination > li:not(.active):not(.disabled) > a:hover,
+.dataTables_paginate a.paginate_button:not(.current):not(.disabled):hover {
+    border-color: #73879c !important;
+    background: #eef3f8 !important;
+    color: #2a3f54;
+}
+
+.dataTables_paginate .pagination > li.active > a,
+.dataTables_paginate a.paginate_button.current,
+.dataTables_paginate a.paginate_active {
+    border-color: #2a3f54 !important;
+    background: #2a3f54 !important;
+    color: #fff;
+    font-weight: 600;
+    cursor: default;
+}
+
+.dataTables_paginate .pagination > li.disabled > a,
+.dataTables_paginate a.paginate_button.disabled {
+    border-color: #e2e8f0 !important;
+    background: #f8fafc !important;
+    color: #64748b;
+    cursor: not-allowed;
+}
+
+.dataTables_paginate .pagination > li > a:focus-visible,
+.dataTables_paginate a.paginate_button:focus-visible,
+.dataTables_paginate a.paginate_active:focus-visible {
+    outline: 2px solid #337ab7;
+    outline-offset: 2px;
+    z-index: 3;
+}
+
+/* Bootstrap's renderer uses a grid; custom pages may use a separate footer. */
+div.dataTables_wrapper div.dataTables_info,
+.file-table-controls .dataTables_info {
+    white-space: normal;
+    color: #526477;
+    font-size: 13px;
+}
+
+.dataTables_wrapper .row div.dataTables_info {
+    float: none;
+    width: auto;
+}
+
+.dataTables_wrapper > .dataTables_info {
+    width: auto;
+    max-width: 100%;
+}
+
+.dataTables_wrapper::after {
+    display: table;
+    clear: both;
+    content: '';
+}
+
+.file-table-controls {
+    flex-wrap: wrap;
+}
+
+.file-table-controls .dataTables_length,
+.file-table-controls .dataTables_info {
+    width: auto;
+}
+
+.file-table-controls .dataTables_length,
+.file-table-controls .dataTables_info,
+.file-table-controls .dataTables_paginate {
+    float: none;
+    min-width: 0;
+    max-width: 100%;
+    padding-top: 0;
+}
+
+div.dataTables_wrapper div.dataTables_paginate,
+div.dataTables_wrapper div.dataTables_paginate ul.pagination {
+    white-space: normal;
+}
+
+div.dataTables_wrapper div.dataTables_paginate ul.pagination {
+    margin: 0;
+}
+
+@media (max-width: 767px) {
+    div.dataTables_wrapper div.dataTables_info,
+    div.dataTables_wrapper div.dataTables_paginate,
+    .file-table-controls .dataTables_info,
+    .file-table-controls .dataTables_paginate {
+        float: none;
+        width: 100%;
+        text-align: center;
+    }
+
+    .dataTables_paginate ul.pagination {
+        justify-content: center;
+    }
+}

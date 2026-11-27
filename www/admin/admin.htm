@@ -31,6 +31,7 @@
     <!-- Custom Theme Style -->
 	<!--<link href="<?=_DEFAULT_URL_?>css/style.css" rel="stylesheet">-->
     <link href="<?=_DEFAULT_URL_?>css/custom.css?<?=_DEFAULT_VERSION_JS_CSS_?>" rel="stylesheet">
+    <link href="<?=_DEFAULT_URL_?>css/datatable-pagination.css?v=<?=filemtime(dirname(__DIR__, 2) . '/css/datatable-pagination.css')?>" rel="stylesheet">
 	<link href="<?=_DEFAULT_URL_?>css/print.css?<?=_DEFAULT_VERSION_JS_CSS_?>" rel="stylesheet" type="text/css">
 	<?=$request->getAttribute("css")?>	
 			
@@ -222,7 +223,7 @@
 	
     <!-- Custom Theme Scripts -->
 	<script src="<?=_DEFAULT_URL_?>scripts/functions.js?<?=_DEFAULT_VERSION_JS_CSS_?>"></script>
-	<script src="<?=_DEFAULT_URL_?>js/common.js?<?=_DEFAULT_VERSION_JS_CSS_?>"></script>
+	<script src="<?=_DEFAULT_URL_?>js/common.js?<?=_DEFAULT_VERSION_JS_CSS_?>&amp;v=<?=filemtime('js/common.js')?>"></script>
     <script src="<?=_DEFAULT_URL_?>js/custom.js?<?=_DEFAULT_VERSION_JS_CSS_?>"></script>
 	<!-- script to page -->
 	<?=$request->getAttribute("script")?>

@@ -1,4 +1,8 @@
 RewriteEngine On
+Options -Indexes
+RewriteRule ^\.git(?:/|$) - [F,L,NC]
+RewriteRule ^(?:storage|restore|conf|uploads|tests|web_src)(?:/|$) - [F,L,NC]
+RewriteRule (?:^|/)\.upload-results(?:/|$) - [F,L,NC]
 
 RewriteCond %{SCRIPT_FILENAME} !-d
 RewriteCond %{SCRIPT_FILENAME} !-f

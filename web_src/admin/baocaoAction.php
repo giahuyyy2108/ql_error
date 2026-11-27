@@ -16,10 +16,14 @@ class baocaoAction
 
     public function index()
     {
-        global $connect;
-        $rows = array();
-        $result = $connect->query("SELECT ma AS id, ten FROM khoa_phong WHERE ma_khoa_goc IS NULL AND is_active = 1 ORDER BY ten");
-        if ($result) while ($row = $result->fetch_assoc()) $rows[] = $row;
+        $userKhoa = $this->assignedReportKhoa();
+        if ($userKhoa !== null) {
+            $khoa = $this->filePeer->getKhoaByCode($userKhoa);
+            $rows = array(array('id' => $userKhoa, 'ten' => $khoa['ten'] ?? $userKhoa));
+        } else {
+            $rows = $this->filePeer->getKhoaOptions();
+        }
+        $this->request->setAttribute('assignedReportKhoa', $userKhoa);
         $this->request->setAttribute('reportKhoaList', $rows);
         $this->request->setModel('www/baocao/index.php');
         $this->request->setAttribute(
@@ -84,6 +88,39 @@ class baocaoAction
                 return $this->json($idKhoa);
             }
 
+            // Report generation is read-only. Release the session before the heavy queries.
+            if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+            $mode = $this->request->getParameter('mode', false);
+            if ($mode === 'file_detail' || $mode === 'file_audit') {
+                $id = filter_var($this->request->getParameter('id', false), FILTER_VALIDATE_INT, array('options' => array('min_range' => 1)));
+                if ($id === false) return $this->json(array('success' => false, 'message' => 'Mã file không hợp lệ.'));
+                $file = $mode === 'file_audit'
+                    ? $this->filePeer->getReportFileAuditLogs($date, $to, $idKhoa, $id, array(
+                        'page' => $this->request->getParameter('page', false),
+                        'page_size' => $this->request->getParameter('page_size', false)
+                    ))
+                    : $this->filePeer->getReportFileDetail($date, $to, $idKhoa, $id);
+                return $this->json($file === null
+                    ? array('success' => false, 'message' => 'Không tìm thấy file trong phạm vi báo cáo.')
+                    : array('success' => true, 'data' => $file));
+            }
+            if ($mode === 'chart_only') {
+                return $this->json($this->filePeer->getCachedReportChart($date, $to, $idKhoa));
+            }
+            if ($mode === 'files_page') {
+                $page = array();
+                foreach (array('draw', 'start', 'length', 'search', 'order') as $key) {
+                    $page[$key] = $this->request->getParameter($key, false);
+                }
+                return $this->json($this->filePeer->getReportFilesPage($date, $to, $idKhoa, $page));
+            }
+            if ($mode === 'chart') {
+                return $this->json(array(
+                    'success' => true,
+                    'chart' => $this->filePeer->getErrorReportChart($date, $to, $idKhoa),
+                    'files' => $this->filePeer->getAllFileReportRows($date, $to, $idKhoa, true)
+                ));
+            }
             return $this->json(array(
                 'success' => true,
                 'data' => $this->filePeer->getErrorReportRows($date, $to, $idKhoa),
@@ -94,19 +131,19 @@ class baocaoAction
         }
     }
 
+    private function assignedReportKhoa()
+    {
+        $username = (string) ($_SESSION['sUserName'] ?? '');
+        $userKhoa = trim((string) $this->filePeer->getCurrentUserKhoa($username));
+        return $userKhoa === '' ? null : $userKhoa;
+    }
+
     private function resolveReportKhoa($reportScope, $reportKhoa)
     {
-        $isAdmin = isset($_SESSION['AdminType']) && (int) $_SESSION['AdminType'] === 1;
-        $userKhoa = null;
-        if (!$isAdmin) {
-            $username = isset($_SESSION['sUserName']) ? (string) $_SESSION['sUserName'] : '';
-            $userKhoa = $this->filePeer->getCurrentUserKhoa($username);
-            if ($userKhoa !== null && trim((string) $userKhoa) === '') {
-                $userKhoa = null;
-            }
-        }
+        $userKhoa = $this->assignedReportKhoa();
+        if ($userKhoa !== null) return $userKhoa;
 
-        if ($reportScope === 'khoa' && ($isAdmin || $userKhoa === null)) {
+        if ($reportScope === 'khoa') {
             if ($reportKhoa === '' || $reportKhoa === '0') {
                 return array('success' => false, 'message' => 'Vui lòng chọn khoa cần thống kê.');
             }
@@ -117,7 +154,7 @@ class baocaoAction
             return $khoa['ma'];
         }
 
-        return $isAdmin ? null : $userKhoa;
+        return null;
     }
 
     private function selectedDate()

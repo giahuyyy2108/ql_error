@@ -1,31 +1,215 @@
 (function ($) {
-    var reportChart;
-    function renderReportChart(rows) {
+    var reportChart, chartSignature, reportPageRequest, reportGeneration = 0;
+    var reportDetailRequest, reportDetailGeneration = 0;
+    var reportAuditRequest, reportAuditParams, reportAuditLoaded = false;
+    var reportAuditPage = 1, reportAuditPages = 1, reportAuditPageSize = 20;
+    var reportStatuses = {0: 'Không lỗi', 1: 'Chưa sửa', 2: 'Sửa chưa đạt', 3: 'Đã sửa'};
+    var reportStatusClasses = {0: 'text-success', 1: 'text-danger', 2: 'text-warning', 3: 'text-success'};
+    var reportDetailModal = $('#report-detail-modal').appendTo(document.body);
+    var reportMoneyFormatter = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 4 });
+    function reportMoney(value) {
+        if (value == null || String(value).trim() === '') return '-';
+        var amount = Number(value);
+        return Number.isFinite(amount) ? reportMoneyFormatter.format(amount) : '-';
+    }
+    function cancelReportDetail() {
+        reportDetailGeneration++;
+        if (reportDetailRequest) reportDetailRequest.abort();
+        if (reportAuditRequest) reportAuditRequest.abort();
+        reportDetailRequest = null;
+        reportAuditRequest = null;
+        reportAuditParams = null;
+        reportAuditLoaded = false;
+        reportAuditPage = reportAuditPages = 1;
+        $('#report-detail-audit-pager, #report-detail-audit-retry').hide();
+    }
+    reportDetailModal.on('hide.bs.modal', cancelReportDetail);
+    function showReportDetailTab(tab) {
+        var audit = tab === 'audit';
+        $('#report-detail-error-tab').toggleClass('active', !audit).attr('aria-selected', String(!audit));
+        $('#report-detail-audit-tab').toggleClass('active', audit).attr('aria-selected', String(audit));
+        $('#report-detail-error-pane').prop('hidden', audit);
+        $('#report-detail-audit-pane').prop('hidden', !audit);
+        if (audit && !reportAuditLoaded) loadReportAudit(reportAuditPage);
+    }
+    $('#report-detail-error-tab').on('click', function () { showReportDetailTab('error'); });
+    $('#report-detail-audit-tab').on('click', function () { showReportDetailTab('audit'); });
+    $('#report-detail-audit-prev').on('click', function () {
+        if (reportAuditPage > 1) loadReportAudit(reportAuditPage - 1);
+    });
+    $('#report-detail-audit-next').on('click', function () {
+        if (reportAuditPage < reportAuditPages) loadReportAudit(reportAuditPage + 1);
+    });
+    $('#report-detail-audit-retry').on('click', function () { loadReportAudit(reportAuditPage); });
+
+    function reportDetailText(value) {
+        return value == null || typeof value === 'object' || String(value).trim() === '' ? '-' : String(value).trim();
+    }
+
+    function reportDetailDate(value) {
+        var valueText = reportDetailText(value);
+        var match = /^(\d{4})[-\/]?(\d{2})[-\/]?(\d{2})(?:\d{4}(?:\d{2})?|[T\s].*)?$/.exec(valueText);
+        if (match) return match[3] + '/' + match[2] + '/' + match[1];
+        match = /^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})$/.exec(valueText);
+        return match ? ('0' + match[1]).slice(-2) + '/' + ('0' + match[2]).slice(-2) + '/' + match[3] : valueText;
+    }
+
+    function auditTransition(before, after, labels) {
+        function format(value) {
+            return value == null ? '—' : (labels ? (labels[value] || '—') : String(value));
+        }
+        return before == null && after == null ? '—' : format(before) + ' → ' + format(after);
+    }
+
+    function loadReportAudit(page) {
+        if (!reportAuditParams || reportAuditRequest) return;
+        var generation = reportDetailGeneration;
+        var body = $('#report-detail-audit');
+        var pager = $('#report-detail-audit-pager');
+        var prev = $('#report-detail-audit-prev'), next = $('#report-detail-audit-next');
+        var retry = $('#report-detail-audit-retry');
+        var info = $('#report-detail-audit-page-info');
+        var actions = {CREATE: 'Import hồ sơ', UPDATE: 'Thay thế hồ sơ', REVALIDATE: 'Kiểm tra lại',
+            REVALIDATE_BEFORE: 'Trước khi kiểm tra lại', DELETE: 'Xóa hồ sơ'};
+        function showMessage(message) {
+            body.empty().append($('<tr>').append($('<td colspan="9" class="text-center">').text(message)));
+        }
+        function showError(message) {
+            reportAuditLoaded = false;
+            reportAuditPage = page;
+            showMessage(message);
+            info.text('Không tải được trang ' + page);
+            retry.show();
+        }
+        reportAuditLoaded = false;
+        pager.show();
+        prev.add(next).prop('disabled', true);
+        retry.hide();
+        info.text('Đang tải trang ' + page + '...');
+        showMessage('Đang tải nhật ký sửa lỗi...');
+        reportAuditRequest = $.getJSON('../baocao/getErrorReport/', $.extend({}, reportAuditParams, {page: page, page_size: reportAuditPageSize}))
+            .done(function (response) {
+                if (generation !== reportDetailGeneration) return;
+                var data = response.data;
+                if (!response.success || !data || !Array.isArray(data.rows)) {
+                    showError(response.message || 'Không thể tải nhật ký sửa lỗi.');
+                    return;
+                }
+                reportAuditLoaded = true;
+                reportAuditPage = Number(data.page) || 1;
+                reportAuditPages = Math.max(1, Math.ceil(Number(data.total) / Number(data.page_size)));
+                info.text('Trang ' + reportAuditPage + '/' + reportAuditPages + ' · ' + Number(data.total).toLocaleString('vi-VN') + ' bản ghi');
+                prev.prop('disabled', reportAuditPage <= 1);
+                next.prop('disabled', reportAuditPage >= reportAuditPages);
+                body.empty();
+                if (!data.rows.length) {
+                    showMessage('Chưa có nhật ký sửa lỗi.');
+                    return;
+                }
+                data.rows.forEach(function (log) {
+                    var row = $('<tr>').appendTo(body);
+                    [log.created_at, actions[log.action] || log.action, log.username, log.khoa_name,
+                        auditTransition(log.old_status, log.new_status, reportStatuses),
+                        auditTransition(log.old_error_count, log.new_error_count),
+                        auditTransition(log.old_warning_count, log.new_warning_count),
+                        log.duration_ms == null ? '—' : Number(log.duration_ms).toLocaleString('vi-VN') + ' ms'
+                    ].forEach(function (value) {
+                        $('<td>').text(value == null || value === '' ? '—' : value).appendTo(row);
+                    });
+                    $('<td class="audit-detail-value">').addClass(log.error_detail ? 'is-error' : 'is-ok')
+                        .text(log.error_detail || '—').appendTo(row);
+                });
+            }).fail(function (_, status) {
+                if (generation !== reportDetailGeneration || status === 'abort') return;
+                showError('Không thể tải nhật ký sửa lỗi. Vui lòng thử lại.');
+            }).always(function () {
+                if (generation === reportDetailGeneration) reportAuditRequest = null;
+            });
+    }
+
+    function openReportDetail(id, params) {
+        cancelReportDetail();
+        var generation = reportDetailGeneration;
+        var modal = reportDetailModal;
+        var message = $('#report-detail-message').removeClass('alert-danger').addClass('alert-info').text('Đang tải chi tiết hồ sơ...').show();
+        $('#report-detail-content').hide();
+        $('#report-detail-errors').empty();
+        $('#report-detail-audit').empty();
+        showReportDetailTab('error');
+        modal.modal('show');
+        reportDetailRequest = $.getJSON('../baocao/getErrorReport/', $.extend({}, params, { mode: 'file_detail', id: id }))
+            .done(function (response) {
+                if (generation !== reportDetailGeneration) return;
+                if (!response.success || !response.data) {
+                    message.removeClass('alert-info').addClass('alert-danger').text(response.message || 'Không thể tải chi tiết hồ sơ.');
+                    return;
+                }
+                var file = response.data;
+                $('#report-detail-mabn').text(file.ma_bn || '-');
+                $('#report-detail-khoa').text(file.khoa_name || file.id_khoa || '-');
+                $('#report-detail-patient-name').text(reportDetailText(file.ho_ten));
+                $('#report-detail-birth').text(reportDetailDate(file.ngay_sinh));
+                var gender = reportDetailText(file.gioi_tinh);
+                $('#report-detail-gender').text(gender === '1' ? 'Nam' : (gender === '2' ? 'Nữ' : gender));
+                $('#report-detail-insurance').text(reportDetailText(file.ma_the_bhyt));
+                $('#report-detail-social-insurance').text(reportDetailText(file.ma_so_bhxh));
+                $('#report-detail-address').text(reportDetailText(file.dia_chi));
+                $('#report-detail-admission').text(reportDetailDate(file.ngay_vao));
+                $('#report-detail-discharge').text(reportDetailDate(file.ngay_ra));
+                $('#report-detail-status').removeClass('text-success text-danger text-warning text-muted')
+                    .addClass(reportStatusClasses[file.correction_status] || 'text-muted')
+                    .text(reportStatuses[file.correction_status] || 'Không xác định');
+                $('#report-detail-error-count').text(reportDetailText(file.error_count));
+                $('#report-detail-warning-count').text(reportDetailText(file.warning_count));
+                $('#report-detail-correction-count').text(reportDetailText(file.correction_count));
+                $('#report-detail-corrected-at').text(reportDetailText(file.corrected_at));
+                var body = $('#report-detail-errors').empty();
+                var errors = Array.isArray(file.errors) ? file.errors : [];
+                errors.forEach(function (error, index) {
+                    var warning = String(error.severity || '').toLowerCase() === 'warning';
+                    var row = $('<tr>').addClass(warning ? 'table-warning' : 'table-danger').appendTo(body);
+                    [index + 1, error.xml, error.field, typeof error.value === 'object' ? JSON.stringify(error.value) : error.value,
+                        (warning ? 'Cảnh báo: ' : '') + (error.message || ''), error.guidance || '-'].forEach(function (value) {
+                        $('<td>').text(value == null || value === '' ? '—' : value).appendTo(row);
+                    });
+                });
+                if (!errors.length) {
+                    var emptyMessage = file.validation_available ? 'Không có lỗi hoặc cảnh báo hiện tại.' : 'Chưa có kết quả kiểm tra.';
+                    if (Number(file.error_count) > 0 || Number(file.warning_count) > 0) emptyMessage = 'Hồ sơ có lỗi hoặc cảnh báo nhưng chưa có nội dung chi tiết được lưu.';
+                    $('<tr>').append($('<td colspan="6" class="text-center">').text(emptyMessage)).appendTo(body);
+                }
+                message.hide();
+                reportAuditParams = $.extend({}, params, { mode: 'file_audit', id: id });
+                $('#report-detail-content').show();
+                modal.modal('handleUpdate');
+                if ($('#report-detail-audit-tab').hasClass('active')) loadReportAudit(1);
+            }).fail(function (_, status) {
+                if (generation !== reportDetailGeneration || status === 'abort') return;
+                message.removeClass('alert-info').addClass('alert-danger').text('Không thể tải chi tiết hồ sơ. Vui lòng thử lại.');
+            });
+    }
+    function renderReportChart(rules) {
         if (typeof Chart === 'undefined' || !document.getElementById('report-error-chart')) return;
-        var grouped = {}, ruleNames = {}, ruleSeverity = {}, ruleCosts = {}, ruleFiles = {};
-        (rows || []).forEach(function (row) {
-            var id = row.rule_id == null || row.rule_id === '' ? 'unknown' : String(row.rule_id);
-            var key = id;
-            ruleNames[key] = row.error || row.message || row.rule_name || row.rule_type || 'Lỗi validation';
-            if (String(row.severity || 'error').toLowerCase() === 'warning') ruleSeverity[key] = 'warning';
-            else if (!ruleSeverity[key]) ruleSeverity[key] = 'error';
-            grouped[key] = (grouped[key] || 0) + 1;
-            if (!ruleFiles[key]) ruleFiles[key] = {};
-            var fileKey = String(row.ma_lk || row.ma_bn || '');
-            if (fileKey && !ruleFiles[key][fileKey]) {
-                ruleFiles[key][fileKey] = true;
-                ruleCosts[key] = (ruleCosts[key] || 0) + (Number(row.total_amount) || 0);
-            }
+        var signature = JSON.stringify(rules || {});
+        if (signature === chartSignature) return;
+        chartSignature = signature;
+        var grouped = {}, ruleNames = {}, ruleSeverity = {}, ruleCosts = {};
+        Object.keys(rules || {}).forEach(function (key) {
+            var rule = rules[key];
+            grouped[key] = Number(rule.count) || 0;
+            ruleNames[key] = rule.name;
+            ruleSeverity[key] = rule.severity;
+            ruleCosts[key] = Number(rule.cost) || 0;
         });
         var items = Object.keys(grouped).sort(function (a, b) { return grouped[b] - grouped[a]; });
         var totalCount = Object.keys(grouped).reduce(function (sum, key) { return sum + grouped[key]; }, 0);
-        if (reportChart) reportChart.destroy();
+        if (reportChart) { reportChart.destroy(); reportChart = null; }
         $('#report-chart-empty').toggle(items.length === 0).text(items.length ? '' : 'Không có lỗi hoặc cảnh báo trong thời gian đã chọn.');
         if (!items.length) return;
         reportChart = new Chart(document.getElementById('report-error-chart').getContext('2d'), {
             type: 'bar',
             data: { labels: items.map(function (x) { return x === 'unknown' ? 'Rule: ?' : 'Rule: ' + x; }), datasets: [{ label: 'Tỷ lệ phát sinh', data: items.map(function (x) { return totalCount ? grouped[x] * 100 / totalCount : 0; }), backgroundColor: items.map(function (x) { return ruleSeverity[x] === 'warning' ? '#f0ad4e' : '#337ab7'; }) }] },
-            options: { responsive: true, maintainAspectRatio: false, legend: { display: false }, scales: { yAxes: [{ ticks: { beginAtZero: true, stepSize: 10, callback: function (value) { return value + '%'; } }, scaleLabel: { display: true, labelString: 'Tỷ lệ (%)' } }] },
+            options: { animation: { duration: 0 }, responsiveAnimationDuration: 0, responsive: true, maintainAspectRatio: false, legend: { display: false }, scales: { yAxes: [{ ticks: { beginAtZero: true, stepSize: 10, callback: function (value) { return value + '%'; } }, scaleLabel: { display: true, labelString: 'Tỷ lệ (%)' } }] },
                 tooltips: { callbacks: { label: function (tooltipItem) {
                     var index = tooltipItem && tooltipItem.index != null ? tooltipItem.index : -1;
                     var id = index >= 0 && items[index] ? items[index] : 'unknown';
@@ -35,56 +219,98 @@
                 } } } }
         });
     }
-    function renderReportFiles(files) {
-        var box = $('#report-file-list').empty();
-        files = files || [];
-        var statusCounts = { CHUA_SUA: 0, SUA_CHUA_DAT: 0, DA_SUA: 0, KHONG_LOI: 0 };
-        files.forEach(function (file) {
-            var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
-            if (Object.prototype.hasOwnProperty.call(statusCounts, status)) statusCounts[status]++;
-        });
-        $('#report-stat-total').text(files.length);
-        $('#report-stat-unfixed').text(statusCounts.CHUA_SUA);
-        $('#report-stat-fixed').text(statusCounts.DA_SUA);
-        $('#report-stat-retry').text(statusCounts.SUA_CHUA_DAT);
-        $('#report-stat-valid').text(statusCounts.KHONG_LOI);
-        if (!files.length) { box.html('<div class="alert alert-warning">Không có file trong phạm vi đã chọn.</div>'); return; }
-        function esc(value) { return $('<div>').text(value == null ? '' : value).html(); }
+    function renderReportFiles(statistics, params) {
+        var box = $('#report-file-list');
+        var generation = ++reportGeneration;
+        if (reportPageRequest) reportPageRequest.abort();
+        if ($.fn.DataTable && $.fn.DataTable.isDataTable('#report-file-table')) {
+            $('#report-file-table').DataTable().destroy();
+        }
+        box.empty();
+        var total = Number(statistics.total) || 0;
+        $('#report-stat-total').text(total);
+        $('#report-stat-unfixed').text(statistics.CHUA_SUA || 0);
+        $('#report-stat-fixed').text(statistics.DA_SUA || 0);
+        $('#report-stat-retry').text(statistics.SUA_CHUA_DAT || 0);
+        $('#report-stat-valid').text(statistics.KHONG_LOI || 0);
+        $('#report-stat-unknown').text(statistics.CHUA_XAC_DINH || 0);
+        if (!total) { box.html('<div class="alert alert-warning">Không có file trong phạm vi đã chọn.</div>'); return; }
+        function esc(value) { return String(value == null ? '' : value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
         function dateVi(value) {
             var text = String(value == null ? '' : value).replace(/\D/g, '');
-            if (text.length >= 8) return text.substring(6, 8) + '/' + text.substring(4, 6) + '/' + text.substring(0, 4);
-            return value == null ? '' : value;
+            return text.length >= 8 ? text.substring(6, 8) + '/' + text.substring(4, 6) + '/' + text.substring(0, 4) : (value == null ? '' : value);
         }
-        files = files.slice().sort(function (a, b) {
-            var levelA = Number(a.error_count || 0) > 0 ? 2 : (Number(a.warning_count || 0) > 0 ? 1 : 0);
-            var levelB = Number(b.error_count || 0) > 0 ? 2 : (Number(b.warning_count || 0) > 0 ? 1 : 0);
-            return levelB - levelA;
-        });
-        var html = '<h4>Danh sách file theo phạm vi thống kê (' + files.length + ')</h4><div class="table-responsive"><table id="report-file-table" class="table table-bordered table-striped table-condensed"><thead><tr><th>STT</th><th>Mã liên kết</th><th>Mã BN</th><th>Điều trị từ</th><th>Điều trị đến</th><th>Lỗi phát sinh</th><th>Trạng thái</th><th>Số tiền</th></tr></thead><tbody>';
-        files.forEach(function (file, index) {
+        function rowData(file, index) {
             var rowClass = Number(file.error_count || 0) > 0 ? 'report-file-error' : (Number(file.warning_count || 0) > 0 ? 'report-file-warning' : '');
-            var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
+            var status = file.correction_status;
             var statusText = ({ CHUA_SUA: 'Chưa sửa', SUA_CHUA_DAT: 'Sửa chưa đạt', DA_SUA: 'Đã sửa', KHONG_LOI: 'Không lỗi' }[status] || 'Không xác định');
             var statusClass = ({ CHUA_SUA: 'label-danger', SUA_CHUA_DAT: 'label-warning', DA_SUA: 'label-success', KHONG_LOI: 'label-default' }[status] || 'label-default');
-            var errorDetail = file.error_fields || file.previous_error_detail || '';
-            html += '<tr class="' + rowClass + '" data-file-status="' + (rowClass || 'normal') + '"><td>' + (index + 1) + '</td><td>' + esc(file.ma_lk) + '</td><td>' + esc(file.ma_bn) + '</td><td>' + esc(dateVi(file.ngay_vao)) + '</td><td>' + esc(dateVi(file.ngay_ra)) + '</td><td>' + esc(errorDetail || '-') + '</td><td><span class="label ' + statusClass + '">' + statusText + '</span></td><td class="text-right">' + esc(file.total_amount) + '</td></tr>';
+            return { cells: [index + 1, esc(file.ma_lk), esc(file.ma_bn), esc(dateVi(file.ngay_vao)),
+                esc(dateVi(file.ngay_ra)), esc(file.error_fields || file.previous_error_detail || '-'),
+                '<span class="label ' + statusClass + '">' + statusText + '</span>', reportMoney(file.total_amount),
+                '<button type="button" class="btn btn-xs btn-info report-view-detail" data-id="' + Number(file.id) + '" title="Xem chi tiết hồ sơ"><i class="fa fa-eye" aria-hidden="true"></i> Chi tiết</button>'], rowClass: rowClass };
+        }
+        box.html('<h4>Danh sách file theo phạm vi thống kê (' + total + ')</h4><div class="alert alert-danger report-page-error" style="display:none"></div><div class="table-responsive"><table id="report-file-table" class="table table-bordered table-striped table-condensed" style="width:100%"><thead><tr><th>STT</th><th>Mã liên kết</th><th>Mã BN</th><th>Điều trị từ</th><th>Điều trị đến</th><th>Lỗi phát sinh</th><th>Trạng thái</th><th>Số tiền (đ)</th><th>Thao tác</th></tr></thead><tbody></tbody></table></div>');
+        box.off('click.reportDetail').on('click.reportDetail', '.report-view-detail', function () {
+            var id = Number($(this).attr('data-id'));
+            if (Number.isInteger(id) && id > 0) openReportDetail(id, params);
         });
-        box.html(html + '</tbody></table></div>');
+        function loadPage(request, callback) {
+            if (reportPageRequest) reportPageRequest.abort();
+            box.find('.report-page-error').hide();
+            function failed(message) {
+                box.find('.report-page-error').text(message || 'Không thể tải danh sách file.').show();
+                callback({ draw: request.draw, recordsTotal: total, recordsFiltered: 0, data: [] });
+            }
+            reportPageRequest = $.getJSON('../baocao/getErrorReport/', $.extend({}, params, request, { mode: 'files_page' }))
+                .done(function (response) {
+                    if (generation !== reportGeneration) return;
+                    if (!response.success) { failed(response.message); return; }
+                    response.data = (response.data || []).map(function (file, index) { return rowData(file, request.start + index); });
+                    callback(response);
+                })
+                .fail(function (_, status) {
+                    if (status !== 'abort' && generation === reportGeneration) failed();
+                });
+        }
         if ($.fn.DataTable) {
             $('#report-file-table').DataTable({
-                pageLength: 100,
-                lengthChange: false,
-                scrollY: '360px',
-                scrollCollapse: true,
-                searching: true,
-                ordering: true,
-                createdRow: function (row) {
-                    var status = $(row).attr('data-file-status');
-                    if (status === 'report-file-error') $(row).find('td').css({ backgroundColor: '#f8d7da', color: '#721c24' });
-                    if (status === 'report-file-warning') $(row).find('td').css({ backgroundColor: '#fff3cd', color: '#856404' });
+                serverSide: true,
+                processing: true,
+                ajax: function (request, callback) {
+                    loadPage({ draw: request.draw, start: request.start, length: request.length, search: request.search, order: request.order }, callback);
                 },
-                language: { search: 'Tìm:', info: 'Hiển thị _START_ đến _END_ trong _TOTAL_ file', infoEmpty: 'Không có file', zeroRecords: 'Không tìm thấy file' }
+                columns: Array.from({ length: 9 }, function (_, index) { return { data: 'cells.' + index }; }),
+                columnDefs: [{ targets: [0, 8], orderable: false, searchable: false, className: 'text-center' },
+                    { targets: [3, 4, 6], className: 'text-center' }, { targets: 7, className: 'text-right' }],
+                order: [],
+                pageLength: 25,
+                lengthMenu: [25, 50, 100],
+                searchDelay: 350,
+                autoWidth: false,
+                createdRow: function (row, data) {
+                    $(row).addClass(data.rowClass).attr('data-file-status', data.rowClass || 'normal');
+                },
+                language: { processing: 'Đang tải danh sách...', search: 'Tìm kiếm:', lengthMenu: 'Hiển thị _MENU_ file', info: 'Hiển thị _START_ đến _END_ trong _TOTAL_ file', infoEmpty: 'Không có file', infoFiltered: '(lọc từ _MAX_ file)', zeroRecords: 'Không tìm thấy file', paginate: { first: 'Đầu', last: 'Cuối', previous: 'Trước', next: 'Sau' } }
             });
+        } else {
+            var controls = $('<div><button type="button" class="btn btn-default report-prev">Trang trước</button> <span class="report-page-info"></span> <button type="button" class="btn btn-default report-next">Trang sau</button></div>').appendTo(box);
+            var start = 0;
+            function showPage() {
+                controls.find('button').prop('disabled', true);
+                loadPage({ draw: 1, start: start, length: 25 }, function (response) {
+                    var html = response.data.map(function (row) {
+                        return '<tr class="' + row.rowClass + '">' + row.cells.map(function (cell) { return '<td>' + cell + '</td>'; }).join('') + '</tr>';
+                    }).join('');
+                    box.find('tbody').html(html);
+                    controls.find('.report-page-info').text((response.data.length ? start + 1 : 0) + '–' + (start + response.data.length) + ' / ' + response.recordsTotal);
+                    controls.find('.report-prev').prop('disabled', start === 0);
+                    controls.find('.report-next').prop('disabled', start + 25 >= response.recordsTotal);
+                });
+            }
+            controls.on('click', '.report-prev', function () { start = Math.max(0, start - 25); showPage(); });
+            controls.on('click', '.report-next', function () { start += 25; showPage(); });
+            showPage();
         }
     }
     function exportXlsx(html, filename) {
@@ -168,7 +394,7 @@
         $('#report-loading-text').text(message || 'Đang xử lý báo cáo...');
         overlay.toggleClass('is-active', reportBusy).attr('aria-hidden', reportBusy ? 'false' : 'true');
         $('.report-page').attr('aria-busy', reportBusy ? 'true' : 'false');
-        $('.report-filter-row :input').prop('disabled', reportBusy);
+        $('.report-filter-row :input').not('[data-report-locked]').prop('disabled', reportBusy);
     }
     function reportFilename(value) {
         var filename = 'bao-cao-' + value;
@@ -211,7 +437,7 @@
         return { type: 'day', value: date, params: { date: date, period: 'day' } };
     }
     var now = new Date();
-    if ($.fn.datepicker) {
+    if ($.fn.datepicker && $.fn.datepicker.dates) {
         $.fn.datepicker.dates.vi = { days: ['Chủ nhật','Thứ hai','Thứ ba','Thứ tư','Thứ năm','Thứ sáu','Thứ bảy'], daysShort: ['CN','T2','T3','T4','T5','T6','T7'], daysMin: ['CN','T2','T3','T4','T5','T6','T7'], months: ['Tháng 1','Tháng 2','Tháng 3','Tháng 4','Tháng 5','Tháng 6','Tháng 7','Tháng 8','Tháng 9','Tháng 10','Tháng 11','Tháng 12'], monthsShort: ['T1','T2','T3','T4','T5','T6','T7','T8','T9','T10','T11','T12'], today: 'Hôm nay', clear: 'Xóa', titleFormat: 'MM yyyy' };
         $('#report-date, #report-from-date, #report-to-date').datepicker({ language: 'vi', autoclose: true, todayHighlight: true, format: 'dd/mm/yyyy' }).datepicker('setDate', now);
         $('#report-month').datepicker({ language: 'vi', autoclose: true, minViewMode: 'months', format: 'mm/yyyy' }).datepicker('setDate', now);
@@ -246,14 +472,14 @@
         var params = $.extend({}, selection.params, { report_scope: $('#report-scope').val(), report_khoa: selectedReportKhoa() });
         setReportBusy(true, 'Đang truy xuất dữ liệu biểu đồ...');
         $('#report-message').text('Đang truy xuất dữ liệu, vui lòng chờ...').removeClass('alert-danger alert-success').addClass('alert-info');
-        $.getJSON('../baocao/getErrorReport/', params)
+        $.getJSON('../baocao/getErrorReport/', $.extend({}, params, { mode: 'chart_only' }))
             .done(function (r) {
                 if (!r.success) {
                     $('#report-message').text(r.message || 'Không thể tải dữ liệu biểu đồ.').removeClass('alert-info alert-success').addClass('alert-danger');
                     return;
                 }
-                renderReportChart(r.data || []);
-                renderReportFiles(r.files || []);
+                renderReportChart(r.chart || {});
+                renderReportFiles(r.statistics || {}, params);
                 $('#report-message').text('Đã cập nhật biểu đồ.').removeClass('alert-danger alert-info').addClass('alert-success');
             })
             .fail(function () {
@@ -283,17 +509,18 @@
                     return ({ CHUA_SUA: 'Chưa sửa', SUA_CHUA_DAT: 'Sửa chưa đạt', DA_SUA: 'Đã sửa', KHONG_LOI: 'Không lỗi' }[status] || 'Không xác định');
                 }
                 function evaluationTable(files) {
-                    var evaluation = { total: 0, valid: 0, fixed: 0, unfixed: 0, retry: 0 };
+                    var evaluation = { total: 0, valid: 0, fixed: 0, unfixed: 0, retry: 0, unknown: 0 };
                     (files || []).forEach(function (file) {
                         evaluation.total++;
-                        if (Number(file.error_count || 0) === 0) evaluation.valid++;
                         var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
+                        if (status === 'KHONG_LOI' || status === 'DA_SUA') evaluation.valid++;
                         if (status === 'DA_SUA') evaluation.fixed++;
                         if (status === 'CHUA_SUA') evaluation.unfixed++;
                         if (status === 'SUA_CHUA_DAT') evaluation.retry++;
+                        if (status === 'CHUA_XAC_DINH') evaluation.unknown++;
                     });
                     var evaluatedTotal = evaluation.fixed + evaluation.unfixed + evaluation.retry;
-                    var completionRate = evaluatedTotal ? (evaluation.fixed * 100 / evaluatedTotal).toFixed(1) + '%' : '100%';
+                    var completionRate = evaluation.unknown ? 'Chưa đủ dữ liệu' : (evaluatedTotal ? (evaluation.fixed * 100 / evaluatedTotal).toFixed(1) + '%' : '100%');
                     return '<table data-sheet-name="ĐÁNH GIÁ" border="1"><tr><th>CHỈ TIÊU</th><th>GIÁ TRỊ</th></tr>'
                         + '<tr>' + cell('KHOA') + cell($('#report-khoa option:selected').text().trim()) + '</tr>'
                         + '<tr>' + cell('TỔNG FILE') + cell(evaluation.total) + '</tr>'
@@ -301,8 +528,9 @@
                         + '<tr>' + cell('ĐÃ SỬA') + cell(evaluation.fixed) + '</tr>'
                         + '<tr>' + cell('CHƯA SỬA') + cell(evaluation.unfixed) + '</tr>'
                         + '<tr>' + cell('SỬA CHƯA ĐẠT') + cell(evaluation.retry) + '</tr>'
+                        + '<tr>' + cell('CHƯA XÁC ĐỊNH') + cell(evaluation.unknown) + '</tr>'
                         + '<tr>' + cell('TỶ LỆ HOÀN THÀNH') + cell(completionRate) + '</tr>'
-                        + '<tr>' + cell('KẾT LUẬN') + cell((evaluation.unfixed + evaluation.retry) ? ('CÒN ' + (evaluation.unfixed + evaluation.retry) + ' FILE CẦN SỬA') : 'ĐÃ HOÀN TẤT') + '</tr></table>';
+                        + '<tr>' + cell('KẾT LUẬN') + cell((evaluation.unfixed + evaluation.retry) ? ('CÒN ' + (evaluation.unfixed + evaluation.retry) + ' FILE CẦN SỬA') : (evaluation.unknown ? 'CHƯA ĐỦ DỮ LIỆU' : 'ĐÃ HOÀN TẤT')) + '</tr></table>';
                 }
                 function departmentSummaryTable(files) {
                     var grouped = {};
@@ -310,25 +538,26 @@
                         var code = String(file.id_khoa || '').trim();
                         var name = String(file.khoa_name || '').trim();
                         var key = code || name || 'KHONG_XAC_DINH';
-                        if (!grouped[key]) grouped[key] = { code: code, name: name || 'Không xác định', total: 0, error: 0, valid: 0, fixed: 0, unfixed: 0, retry: 0 };
+                        if (!grouped[key]) grouped[key] = { code: code, name: name || 'Không xác định', total: 0, error: 0, valid: 0, fixed: 0, unfixed: 0, retry: 0, unknown: 0 };
                         var item = grouped[key];
                         var errorCount = Number(file.error_count || 0);
                         var status = String(file.correction_status || (errorCount > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
                         item.total++;
                         if (errorCount > 0) item.error++;
-                        else item.valid++;
+                        else if (status !== 'CHUA_XAC_DINH') item.valid++;
+                        else item.unknown++;
                         if (status === 'DA_SUA') item.fixed++;
                         if (status === 'CHUA_SUA') item.unfixed++;
                         if (status === 'SUA_CHUA_DAT') item.retry++;
                     });
                     var rows = Object.keys(grouped).map(function (key) { return grouped[key]; }).sort(function (a, b) { return a.name.localeCompare(b.name, 'vi'); });
-                    var table = '<table data-sheet-name="TỔNG HỢP KHOA" border="1"><tr><th>STT</th><th>Mã khoa</th><th>Tên khoa</th><th>Tổng file</th><th>Số file lỗi</th><th>Số file hợp lệ</th><th>Số file đã sửa</th><th>Số file chưa sửa</th><th>Số file sửa chưa đạt</th></tr>';
-                    var totals = { total: 0, error: 0, valid: 0, fixed: 0, unfixed: 0, retry: 0 };
+                    var table = '<table data-sheet-name="TỔNG HỢP KHOA" border="1"><tr><th>STT</th><th>Mã khoa</th><th>Tên khoa</th><th>Tổng file</th><th>Số file lỗi</th><th>Số file hợp lệ</th><th>Số file đã sửa</th><th>Số file chưa sửa</th><th>Số file sửa chưa đạt</th><th>Chưa xác định</th></tr>';
+                    var totals = { total: 0, error: 0, valid: 0, fixed: 0, unfixed: 0, retry: 0, unknown: 0 };
                     rows.forEach(function (row, index) {
-                        table += '<tr>' + [index + 1, row.code, row.name, row.total, row.error, row.valid, row.fixed, row.unfixed, row.retry].map(cell).join('') + '</tr>';
+                        table += '<tr>' + [index + 1, row.code, row.name, row.total, row.error, row.valid, row.fixed, row.unfixed, row.retry, row.unknown].map(cell).join('') + '</tr>';
                         Object.keys(totals).forEach(function (key) { totals[key] += row[key]; });
                     });
-                    table += '<tr>' + ['', '', 'TỔNG CỘNG', totals.total, totals.error, totals.valid, totals.fixed, totals.unfixed, totals.retry].map(cell).join('') + '</tr>';
+                    table += '<tr>' + ['', '', 'TỔNG CỘNG', totals.total, totals.error, totals.valid, totals.fixed, totals.unfixed, totals.retry, totals.unknown].map(cell).join('') + '</tr>';
                     return table + '</table>';
                 }
                 function monthDailyErrorSummaryTable(files, errorRows, monthValue) {
@@ -364,16 +593,17 @@
                 }
                 var html = '<html><head><meta charset="utf-8"></head><body>';
                 if (type === 'month') {
-                    var evaluation = { total: 0, fixed: 0, unfixed: 0, retry: 0 };
+                    var evaluation = { total: 0, fixed: 0, unfixed: 0, retry: 0, unknown: 0 };
                     (response.files || []).forEach(function (file) {
                         evaluation.total++;
                         var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
                         if (status === 'DA_SUA') evaluation.fixed++;
                         if (status === 'CHUA_SUA') evaluation.unfixed++;
                         if (status === 'SUA_CHUA_DAT') evaluation.retry++;
+                        if (status === 'CHUA_XAC_DINH') evaluation.unknown++;
                     });
                     var evaluatedTotal = evaluation.fixed + evaluation.unfixed + evaluation.retry;
-                    var completionRate = evaluatedTotal ? (evaluation.fixed * 100 / evaluatedTotal).toFixed(1) + '%' : '100%';
+                    var completionRate = evaluation.unknown ? 'Chưa đủ dữ liệu' : (evaluatedTotal ? (evaluation.fixed * 100 / evaluatedTotal).toFixed(1) + '%' : '100%');
                     html += '<table data-sheet-name="ĐÁNH GIÁ" border="1"><tr><th>CHỈ TIÊU</th><th>GIÁ TRỊ</th></tr>';
                     if ($('#report-scope').val() === 'khoa') {
                         html += '<tr>' + cell('KHOA') + cell($('#report-khoa option:selected').text().trim()) + '</tr>';
@@ -382,8 +612,9 @@
                         + '<tr>' + cell('ĐÃ SỬA') + cell(evaluation.fixed) + '</tr>'
                         + '<tr>' + cell('CHƯA SỬA') + cell(evaluation.unfixed) + '</tr>'
                         + '<tr>' + cell('SỬA CHƯA ĐẠT') + cell(evaluation.retry) + '</tr>'
+                        + '<tr>' + cell('CHƯA XÁC ĐỊNH') + cell(evaluation.unknown) + '</tr>'
                         + '<tr>' + cell('TỶ LỆ HOÀN THÀNH') + cell(completionRate) + '</tr>'
-                        + '<tr>' + cell('KẾT LUẬN') + cell((evaluation.unfixed + evaluation.retry) ? ('CÒN ' + (evaluation.unfixed + evaluation.retry) + ' FILE CẦN SỬA') : 'ĐÃ HOÀN TẤT') + '</tr></table>';
+                        + '<tr>' + cell('KẾT LUẬN') + cell((evaluation.unfixed + evaluation.retry) ? ('CÒN ' + (evaluation.unfixed + evaluation.retry) + ' FILE CẦN SỬA') : (evaluation.unknown ? 'CHƯA ĐỦ DỮ LIỆU' : 'ĐÃ HOÀN TẤT')) + '</tr></table>';
                     var dates = [], grouped = {};
                     var monthParts = value.split('-');
                     var monthYear = Number(monthParts[0]), monthNumber = Number(monthParts[1]);

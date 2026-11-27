@@ -5,6 +5,10 @@
  *
  * Service này chỉ quản lý file system, không truy cập database.
  */
+class XmlStoredFileMissingException extends RuntimeException
+{
+}
+
 class FileStorageService
 {
     private $projectRoot;
@@ -52,7 +56,7 @@ class FileStorageService
     public function resolveStoredFilePath($filePath)
     {
         if (!is_string($filePath) || trim($filePath) === '') {
-            throw new RuntimeException('Đường dẫn file XML không hợp lệ.');
+            throw new XmlStoredFileMissingException('Đường dẫn file XML không hợp lệ.');
         }
 
         $allowedRoots = array();
@@ -123,6 +127,10 @@ class FileStorageService
                     . 'Kiểm tra kết nối và quyền truy cập thư mục của tài khoản chạy Apache/PHP.'
                 );
             }
+            $parent = realpath(dirname($candidate));
+            if ($parent !== false && is_dir($parent) && is_readable($parent) && !file_exists($candidate)) {
+                throw new XmlStoredFileMissingException('Không tìm thấy file XML trong thư mục lưu trữ.');
+            }
             throw new RuntimeException('Không tìm thấy file XML trong thư mục lưu trữ.');
         }
 
@@ -135,7 +143,7 @@ class FileStorageService
             }
         }
         if (!$isAllowed) {
-            throw new RuntimeException('Không tìm thấy file XML trong thư mục lưu trữ.');
+            throw new XmlStoredFileMissingException('Không tìm thấy file XML trong thư mục lưu trữ.');
         }
 
         return $resolved;
@@ -294,8 +302,47 @@ class FileStorageService
         );
     }
 
-    public function copyToPortal($source, $fileId, $archiveDate = null, $portalRoot = null)
+    public function matchesContentHash($path, $expectedHash)
     {
+        clearstatcache(true, $path);
+        return @hash_file('sha256', $path) === $expectedHash;
+    }
+
+    public function writeVerifiedSnapshot($path, $content)
+    {
+        $output = @fopen($path, 'xb');
+        if (!$output && file_exists($path)) {
+            $path = $this->uniqueDestination(dirname($path), basename($path));
+            $output = @fopen($path, 'xb');
+        }
+        if (!$output) {
+            throw new RuntimeException('Không thể tạo bản sao XML.');
+        }
+        $verified = false;
+        try {
+            try {
+                if (fwrite($output, $content) !== strlen($content) || !fflush($output)) {
+                    throw new RuntimeException('Không thể ghi đầy đủ bản sao XML.');
+                }
+            } finally {
+                fclose($output);
+            }
+            if (!$this->matchesContentHash($path, hash('sha256', $content))) {
+                throw new RuntimeException('Bản sao XML không khớp nội dung đã đọc.');
+            }
+            $verified = true;
+            return $path;
+        } finally {
+            if (!$verified) @unlink($path);
+        }
+    }
+
+    public function copyToPortal($source, $fileId, $archiveDate = null, $portalRoot = null, $content = null)
+    {
+        if ($content === null) {
+            $content = @file_get_contents($source);
+            if ($content === false) throw new RuntimeException('Không thể đọc file để đẩy cổng.');
+        }
         $archiveDate = $archiveDate !== null ? $archiveDate : date('Ymd');
         $portalRoot = trim((string) $portalRoot);
         $baseDirectory = $portalRoot !== ''
@@ -314,9 +361,8 @@ class FileStorageService
                 . ($extension !== '' ? '.' . $extension : '');
             $archivePath = $directory . DIRECTORY_SEPARATOR . $archiveName;
         }
-        if (!copy($source, $archivePath)) {
-            throw new RuntimeException('Không thể chuyển file vào thư mục lưu theo ngày.');
-        }
+        $archivePath = $this->writeVerifiedSnapshot($archivePath, $content);
+        $archiveName = basename($archivePath);
 
         return array(
             'name' => $archiveName,

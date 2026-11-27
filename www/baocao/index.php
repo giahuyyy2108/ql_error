@@ -1,3 +1,4 @@
+<?php $assignedReportKhoa = (string) $request->getAttribute('assignedReportKhoa'); ?>
 <div class="x_panel report-page">
     <div class="x_title">
         <h2><i class="fa fa-line-chart"></i> Báo cáo và thống kê</h2>
@@ -40,17 +41,21 @@
                 </div>
                 <div class="col-sm-3 col-md-2">
                     <label for="report-scope">Phạm vi</label>
-                    <select id="report-scope" class="form-control">
+                    <select id="report-scope" class="form-control"<?= $assignedReportKhoa !== '' ? ' disabled data-report-locked="1"' : '' ?>>
+                        <?php if ($assignedReportKhoa === '') { ?>
                         <option value="hospital">Toàn viện</option>
-                        <option value="khoa">Theo khoa</option>
+                        <?php } ?>
+                        <option value="khoa"<?= $assignedReportKhoa !== '' ? ' selected' : '' ?>>Theo khoa</option>
                     </select>
                 </div>
                 <div id="report-khoa-wrap" class="col-sm-3 col-md-3 report-khoa-slot">
                     <label for="report-khoa">Khoa</label>
-                    <select id="report-khoa" class="form-control">
+                    <select id="report-khoa" class="form-control"<?= $assignedReportKhoa !== '' ? ' disabled data-report-locked="1"' : '' ?>>
+                        <?php if ($assignedReportKhoa === '') { ?>
                         <option value="0">-- Chọn khoa --</option>
+                        <?php } ?>
                         <?php foreach (($request->getAttribute('reportKhoaList') ?: array()) as $khoa) { ?>
-                            <option value="<?=htmlspecialchars((string) $khoa['id'], ENT_QUOTES, 'UTF-8')?>"><?=htmlspecialchars((string) $khoa['ten'], ENT_QUOTES, 'UTF-8')?></option>
+                            <option value="<?=htmlspecialchars((string) $khoa['id'], ENT_QUOTES, 'UTF-8')?>"<?= $assignedReportKhoa === (string) $khoa['id'] ? ' selected' : '' ?>><?=htmlspecialchars((string) $khoa['ten'], ENT_QUOTES, 'UTF-8')?></option>
                         <?php } ?>
                     </select>
                 </div>
@@ -91,6 +96,10 @@
                     <i class="fa fa-check" aria-hidden="true"></i>
                     <div><strong id="report-stat-valid">0</strong><span>Không lỗi</span></div>
                 </div>
+                <div class="file-stat-card">
+                    <i class="fa fa-question-circle" aria-hidden="true"></i>
+                    <div><strong id="report-stat-unknown">0</strong><span>Chưa xác định</span></div>
+                </div>
             </div>
         </section>
 
@@ -104,5 +113,71 @@
         </section>
 
         <div id="report-message" class="alert alert-info report-message">Chọn thời gian và chức năng cần thực hiện.</div>
+    </div>
+</div>
+
+<div class="modal" id="report-detail-modal" tabindex="-1" role="dialog" aria-labelledby="report-detail-title">
+    <div class="modal-dialog modal-lg" role="document">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h4 class="modal-title" id="report-detail-title">Chi tiết hồ sơ</h4>
+                <button type="button" class="close" data-dismiss="modal" aria-label="Đóng"><span aria-hidden="true">&times;</span></button>
+            </div>
+            <div class="modal-body">
+                <div id="report-detail-message" class="alert alert-info" role="status"></div>
+                <div id="report-detail-content" style="display:none">
+                    <div class="report-detail-meta">
+                        <div><span>Họ tên bệnh nhân</span><strong id="report-detail-patient-name"></strong></div>
+                        <div><span>Mã bệnh nhân</span><strong id="report-detail-mabn"></strong></div>
+                        <div><span>Khoa phòng</span><strong id="report-detail-khoa"></strong></div>
+                        <div><span>Ngày sinh</span><strong id="report-detail-birth"></strong></div>
+                        <div><span>Giới tính</span><strong id="report-detail-gender"></strong></div>
+                        <div><span>Mã thẻ BHYT</span><strong id="report-detail-insurance"></strong></div>
+                        <div><span>Mã số BHXH</span><strong id="report-detail-social-insurance"></strong></div>
+                        <div><span>Ngày vào</span><strong id="report-detail-admission"></strong></div>
+                        <div><span>Ngày ra</span><strong id="report-detail-discharge"></strong></div>
+                        <div class="report-detail-address"><span>Địa chỉ</span><strong id="report-detail-address"></strong></div>
+                    </div>
+                    <div class="report-detail-summary" aria-label="Tình trạng hồ sơ">
+                        <div><span>Trạng thái hồ sơ</span><strong id="report-detail-status"></strong></div>
+                        <div><span>Tổng số lỗi</span><strong id="report-detail-error-count" class="text-danger"></strong></div>
+                        <div><span>Tổng số cảnh báo</span><strong id="report-detail-warning-count" class="text-warning"></strong></div>
+                        <div><span>Số lần sửa</span><strong id="report-detail-correction-count"></strong></div>
+                        <div><span>Thời điểm sửa đạt</span><strong id="report-detail-corrected-at"></strong></div>
+                    </div>
+                    <ul class="nav nav-tabs report-detail-tabs" role="tablist">
+                        <li class="nav-item" role="presentation"><button type="button" class="nav-link active" id="report-detail-error-tab" role="tab" aria-controls="report-detail-error-pane" aria-selected="true"><i class="fa fa-list-alt"></i> Chi tiết lỗi</button></li>
+                        <li class="nav-item" role="presentation"><button type="button" class="nav-link" id="report-detail-audit-tab" role="tab" aria-controls="report-detail-audit-pane" aria-selected="false"><i class="fa fa-history"></i> Nhật ký sửa lỗi</button></li>
+                    </ul>
+                    <div class="report-detail-panels">
+                        <div id="report-detail-error-pane" role="tabpanel" aria-labelledby="report-detail-error-tab">
+                            <div class="table-responsive report-detail-scroll">
+                                <table class="table table-bordered table-condensed">
+                                    <thead><tr><th>STT</th><th>XML</th><th>Tên trường</th><th>Giá trị</th><th>Nội dung</th><th>Hướng xử lý</th></tr></thead>
+                                    <tbody id="report-detail-errors"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                        <div id="report-detail-audit-pane" role="tabpanel" aria-labelledby="report-detail-audit-tab" hidden>
+                            <div class="report-detail-scroll audit-table-wrap">
+                                <table class="table table-condensed audit-table">
+                                    <thead><tr><th>Thời gian</th><th>Thao tác</th><th>Người dùng</th><th>Khoa</th><th>Trạng thái trước → sau</th><th>Lỗi trước → sau</th><th>Cảnh báo trước → sau</th><th>Thời gian xử lý</th><th>Chi tiết lỗi</th></tr></thead>
+                                    <tbody id="report-detail-audit"></tbody>
+                                </table>
+                            </div>
+                            <div id="report-detail-audit-pager" class="report-detail-audit-pager" style="display:none">
+                                <span id="report-detail-audit-page-info" role="status" aria-live="polite"></span>
+                                <div class="btn-group">
+                                    <button type="button" id="report-detail-audit-prev" class="btn btn-sm btn-default">‹ Trước</button>
+                                    <button type="button" id="report-detail-audit-next" class="btn btn-sm btn-default">Sau ›</button>
+                                </div>
+                                <button type="button" id="report-detail-audit-retry" class="btn btn-sm btn-default" style="display:none">Tải lại</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer"><button type="button" class="btn btn-default" data-dismiss="modal">Đóng</button></div>
+        </div>
     </div>
 </div>

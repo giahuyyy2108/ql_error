@@ -4,11 +4,23 @@
     var baseUrl = $('#ULocal').val();
     var csrf = $('#hoso-csrf').val();
     var deletingAll = false;
-    var currentRows = [];
+    var currentTotal = 0;
+    var currentStatistics = {};
+    var latestDraw = 0;
     var searchTimer = null;
     var activeRequest = null;
     var loadingRows = false;
     var exporting = false;
+    var layoutFrame = null;
+    var lastTableWidth = null;
+
+    function scheduleTableLayout() {
+        if (layoutFrame !== null) return;
+        layoutFrame = window.requestAnimationFrame(function () {
+            layoutFrame = null;
+            fitTableToViewport();
+        });
+    }
 
     function escapeHtml(value) {
         return $('<div>').text(value == null ? '' : String(value)).html();
@@ -33,8 +45,18 @@
     }
 
     function selectedMonth() {
-        var match = /^(\d{2})\/(\d{4})$/.exec($('#hoso-export-month').val());
-        return match ? match[2] + '-' + match[1] : '';
+        var match = /^(\d{2})\/(\d{4})$/.exec($('#hoso-month').val());
+        if (!match || Number(match[1]) < 1 || Number(match[1]) > 12) return '';
+        var month = match[2] + '-' + match[1];
+        return month <= $('#hoso-date').attr('data-today').slice(0, 7) ? month : '';
+    }
+
+    function selectedPeriod() {
+        return $('input[name="hoso-period"]:checked').val() === 'month' ? 'month' : 'day';
+    }
+
+    function selectedFilterDate() {
+        return selectedPeriod() === 'month' ? selectedMonth() : selectedDate();
     }
 
     function displayDate(isoDate) {
@@ -47,18 +69,48 @@
     }
 
     function message(text, isError) {
-        $('#hoso-message').toggleClass('alert-danger', !!isError)
-            .toggleClass('alert-success', !isError).text(text).show();
+        Swal.fire({
+            toast: true,
+            position: 'top-end',
+            icon: isError ? 'error' : 'success',
+            titleText: text,
+            showConfirmButton: false,
+            timer: isError ? 7000 : 3500,
+            timerProgressBar: true
+        });
+    }
+
+    function selectableRows() {
+        return $('#hoso-table tbody .hoso-select:not(.hoso-select-locked)');
+    }
+
+    function updateSelectionControls() {
+        var rows = selectableRows();
+        var count = rows.filter(':checked').length;
+        var busy = deletingAll || loadingRows;
+        rows.prop('disabled', busy);
+        $('#hoso-table tbody .hoso-delete').prop('disabled', busy);
+        $('#hoso-table-area .dataTables_scrollHead .hoso-select-all').prop('disabled', busy || !rows.length)
+            .prop('checked', rows.length > 0 && count === rows.length)
+            .prop('indeterminate', count > 0 && count < rows.length);
+        $('#hoso-table thead .hoso-select-all').prop('disabled', true).attr('tabindex', '-1');
+        $('#hoso-selected-count').text(count);
+        $('#hoso-delete-selected').prop('disabled', busy || count === 0);
     }
 
     function updateCounts() {
-        var removable = currentRows.filter(function (row) { return !row.da_day_cong; }).length;
-        $('#hoso-total').text(currentRows.length);
-        $('#hoso-deletable').text(removable);
-        // Xóa tất cả luôn chỉ áp dụng theo ngày; không xóa theo kết quả tìm toàn khoa.
-        $('#hoso-delete-all').prop('disabled', deletingAll || loadingRows || !!searchText() || removable === 0);
+        $('#hoso-total').text(currentTotal);
+        $('#hoso-stat-title').text(searchText() ? 'Thống kê kết quả tìm kiếm' :
+            (selectedPeriod() === 'month' ? 'Thống kê theo tháng' : 'Thống kê theo ngày'));
+        $('#hoso-stat-success').text(Number(currentStatistics.success) || 0);
+        $('#hoso-stat-failed').text(Number(currentStatistics.failed) || 0);
+        $('#hoso-stat-warning').text(Number(currentStatistics.warnings) || 0);
+        var processing = Number(currentStatistics.processing) || 0;
+        $('#hoso-stat-processing').text(processing);
+        $('.hoso-page .file-stat-processing > .fa').toggleClass('file-stat-spin', processing > 0);
         // Tháng được xuất bằng truy vấn riêng; ngày đang xem có thể chưa có hồ sơ.
         $('#hoso-export').prop('disabled', deletingAll || exporting);
+        updateSelectionControls();
     }
 
     if ($.fn.datepicker) {
@@ -75,9 +127,9 @@
             language: 'vi', autoclose: true, todayHighlight: true,
             format: 'dd/mm/yyyy', weekStart: 1
         });
-        $('#hoso-export-month').datepicker({
+        $('#hoso-month').datepicker({
             language: 'vi', autoclose: true, minViewMode: 'months',
-            format: 'mm/yyyy'
+            format: 'mm/yyyy', endDate: displayDate($('#hoso-date').attr('data-today')).slice(3)
         });
     }
 
@@ -86,7 +138,12 @@
             url: baseUrl + 'hoso/getData/',
             type: 'POST',
             data: function (data) {
-                data.date = selectedDate();
+                latestDraw = Number(data.draw);
+                loadingRows = true;
+                selectableRows().prop('checked', false);
+                updateCounts();
+                data.period = selectedPeriod();
+                data.date = selectedFilterDate();
                 data.search = searchText();
             },
             beforeSend: function (xhr) {
@@ -94,36 +151,52 @@
                 activeRequest = xhr;
             },
             dataSrc: function (response) {
-                currentRows = response && $.isArray(response.data) ? response.data : [];
+                var rows = response && $.isArray(response.data) ? response.data : [];
+                if (!response || Number(response.draw) !== latestDraw) return rows;
+                currentTotal = Number(response.recordsFiltered) || 0;
+                currentStatistics = response.statistics || {};
                 loadingRows = false;
                 if (response && response.error) message(response.error, true);
                 updateCounts();
-                return currentRows;
+                return rows;
             },
             error: function (xhr) {
                 if (xhr.statusText === 'abort') return;
-                currentRows = [];
+                currentTotal = 0;
+                currentStatistics = {};
                 loadingRows = false;
                 updateCounts();
                 message(xhr.status === 401 ? 'Phiên đăng nhập đã hết hạn.' : 'Không thể tải danh sách hồ sơ.', true);
             }
         },
+        serverSide: true,
+        processing: true,
+        searching: false,
         paging: true,
         pageLength: 100,
         lengthMenu: [[50, 100, 250, 500], [50, 100, 250, 500]],
-        autoWidth: false,
+        autoWidth: true,
+        scrollY: '60vh',
+        scrollX: true,
+        scrollCollapse: true,
         order: [],
-        dom: 'lrtip',
+        dom: 'lrt<"hoso-table-footer"ip>',
         columns: [
+            { data: null, orderable: false, searchable: false, className: 'text-center',
+                render: function (data, type, row) {
+                    if (type !== 'display') return '';
+                    var locked = row.da_day_cong || row.status === 'revalidating' || !row.update_date;
+                    return '<input type="checkbox" class="hoso-select' + (locked ? ' hoso-select-locked' : '') + '"' +
+                        ' aria-label="Chọn hồ sơ ' + Number(row.id) + '" data-id="' + Number(row.id) +
+                        '" data-date="' + escapeHtml(row.update_date) + '"' +
+                        (locked ? ' disabled title="Hồ sơ không thể xóa"' : '') + '>';
+                } },
             { data: null, orderable: false, searchable: false, className: 'text-center',
                 render: function (data, type, row, meta) { return meta.row + meta.settings._iDisplayStart + 1; } },
             { data: 'ma_bn', defaultContent: '', render: function (value, type) {
                 return type === 'display' ? escapeHtml(value) : (value || '');
             } },
             { data: 'ma_the_bhyt', defaultContent: '', render: function (value, type) {
-                return type === 'display' ? escapeHtml(value) : (value || '');
-            } },
-            { data: 'dia_chi', defaultContent: '', className: 'hoso-address', render: function (value, type) {
                 return type === 'display' ? escapeHtml(value) : (value || '');
             } },
             { data: 'ngay_sinh', defaultContent: '', className: 'text-center', render: function (value, type) {
@@ -161,6 +234,15 @@
             $(tr).toggleClass('file-row-has-error', Number(row.error_count) > 0)
                 .toggleClass('file-row-has-warning', Number(row.error_count) === 0 && Number(row.warning_count) > 0);
         },
+        drawCallback: function () {
+            var api = this.api();
+            updateSelectionControls();
+            scheduleTableLayout();
+            var info = api.page.info();
+            if (info.start > 0 && info.start >= info.recordsDisplay) {
+                window.setTimeout(function () { api.ajax.reload(); }, 0);
+            }
+        },
         language: {
             zeroRecords: 'Không có hồ sơ XML',
             emptyTable: 'Không có hồ sơ XML phù hợp',
@@ -172,33 +254,97 @@
         }
     });
 
-    $('#hoso-date').on('change', function () {
-        $('#hoso-message').hide();
+    var page = $('.hoso-page');
+    var main = page.closest('.right_col').addClass('hoso-main');
+    var pageTitle = main.children('.page-title');
+    pageTitle.toggleClass('hoso-empty-title', !$.trim(pageTitle.text()));
+    var footer = main.siblings('footer');
+
+    function fitTableToViewport() {
+        var settings = table.settings()[0];
+        var scrollBody = settings.nScrollBody;
+        if (!scrollBody || !main.length) return;
+
+        var height = '60vh';
+        if (window.matchMedia('(min-width: 768px) and (min-height: 550px)').matches) {
+            var viewportHeight = document.documentElement.clientHeight;
+            var scrollOffset = window.pageYOffset || 0;
+            var footerHeight = footer.is(':visible') ? footer.outerHeight(true) : 0;
+            var mainTop = main[0].getBoundingClientRect().top + scrollOffset;
+            var mainHeight = Math.max(0, viewportHeight - mainTop - footerHeight);
+            main[0].style.setProperty('--hoso-main-height', mainHeight + 'px');
+
+            var bodyRect = scrollBody.getBoundingClientRect();
+            var panelBottom = page[0].getBoundingClientRect().bottom;
+            var belowTable = panelBottom - bodyRect.bottom +
+                (page.outerHeight(true) - page.outerHeight()) +
+                (parseFloat(main.css('padding-bottom')) || 0) + footerHeight + 8;
+            height = Math.max(120, Math.floor(viewportHeight - bodyRect.top - scrollOffset - belowTable)) + 'px';
+        } else {
+            main[0].style.removeProperty('--hoso-main-height');
+        }
+
+        var tableWidth = settings.nTableWrapper.clientWidth;
+        if (settings.oScroll.sY !== height || lastTableWidth !== tableWidth) {
+            var scrollTop = scrollBody.scrollTop;
+            var scrollLeft = scrollBody.scrollLeft;
+            lastTableWidth = tableWidth;
+            settings.oScroll.sY = height;
+            scrollBody.style.maxHeight = height;
+            table.columns.adjust();
+            scrollBody.scrollTop = scrollTop;
+            scrollBody.scrollLeft = scrollLeft;
+            $(scrollBody).trigger('scroll');
+        }
+    }
+
+    $(window).on('resize.hosoLayout', scheduleTableLayout);
+    if (window.ResizeObserver) {
+        var layoutObserver = new window.ResizeObserver(scheduleTableLayout);
+        layoutObserver.observe(page[0]);
+        pageTitle.add(footer).each(function () { layoutObserver.observe(this); });
+    }
+    scheduleTableLayout();
+
+    function reloadPeriod() {
         if (searchText()) return; // Khi đang tìm, không giới hạn ngày.
-        currentRows = [];
+        clearTimeout(searchTimer);
+        currentTotal = 0;
+        currentStatistics = {};
         loadingRows = true;
         updateCounts();
         table.ajax.reload();
+    }
+
+    $('input[name="hoso-period"]').on('change', function () {
+        var monthly = selectedPeriod() === 'month';
+        $('#hoso-day-filter').toggle(!monthly);
+        $('#hoso-date').prop('disabled', monthly);
+        $('#hoso-month-filter').toggle(monthly);
+        $('#hoso-month').prop('disabled', !monthly);
+        updateCounts();
+        reloadPeriod();
+    });
+    $('#hoso-date, #hoso-month').on('change', function () {
+        if (this.id === 'hoso-month' && !selectedMonth()) {
+            $(this).val(displayDate($('#hoso-date').attr('data-today')).slice(3));
+        }
+        reloadPeriod();
     });
     $('#hoso-search').on('input', function () {
         clearTimeout(searchTimer);
         loadingRows = true;
+        selectableRows().prop('checked', false);
         updateCounts();
         searchTimer = setTimeout(function () {
-            $('#hoso-message').hide();
             table.ajax.reload();
-        }, 300);
+        }, 450);
     });
     $('#hoso-refresh').on('click', function () {
         clearTimeout(searchTimer);
-        $('#hoso-message').hide();
         loadingRows = true;
         updateCounts();
         table.ajax.reload(null, false);
-    });
-    $('#hoso-export-period').on('change', function () {
-        var monthly = $(this).val() === 'month';
-        $('#hoso-export-month').toggle(monthly).prop('disabled', !monthly);
     });
     $('#hoso-export').on('click', function () {
         if (exporting || deletingAll) return;
@@ -206,8 +352,8 @@
             message('Trình duyệt chưa tải được thư viện xuất Excel.', true);
             return;
         }
-        var period = $('#hoso-export-period').val();
-        var date = period === 'month' ? selectedMonth() : selectedDate();
+        var period = selectedPeriod();
+        var date = selectedFilterDate();
         if ((period === 'day' && !/^\d{4}-\d{2}-\d{2}$/.test(date)) ||
             (period === 'month' && !/^\d{4}-\d{2}$/.test(date))) {
             message('Vui lòng chọn ngày hoặc tháng cần xuất Excel.', true);
@@ -215,7 +361,6 @@
         }
         exporting = true;
         updateCounts();
-        $('#hoso-message').hide();
         var exported = null;
         $.ajax({
             url: baseUrl + 'hoso/getExportData/',
@@ -259,201 +404,37 @@
         });
     });
 
-    // Upload theo từng file vào hàng đợi chung, luôn gắn khoa theo tài khoản ở server.
-    var uploading = false;
-    var uploadPollTimer = null;
-    var uploadGeneration = 0;
-
-    function uploadMessage(text, isError) {
-        $('#hoso-upload-message').toggleClass('alert-danger', !!isError)
-            .toggleClass('alert-info', !isError).text(text).show();
-    }
-
-    function uploadProgressMessage(text, isError) {
-        $('#hoso-upload-progress').toggleClass('alert-danger', !!isError)
-            .toggleClass('alert-info', !isError).text(text).show();
-    }
-
     function refreshUploadedRows() {
         // Hồ sơ mới có update_at theo ngày worker xử lý, không theo ngày đang lọc.
-        if (!searchText() && selectedDate() !== $('#hoso-date').attr('data-today')) {
-            $('#hoso-date').val(displayDate($('#hoso-date').attr('data-today')));
+        if (!searchText()) {
+            var today = $('#hoso-date').attr('data-today');
+            if (selectedPeriod() === 'month') {
+                $('#hoso-month').val(displayDate(today).slice(3));
+            } else {
+                $('#hoso-date').val(displayDate(today));
+            }
         }
         table.ajax.reload(null, false);
     }
 
-    function watchUploadedFiles(names) {
-        if (!names.length) return;
-        var attempts = 0;
-        var failures = 0;
-        var generation = uploadGeneration;
-
-        function poll() {
-            if (generation !== uploadGeneration) return;
-            $.ajax({
-                url: baseUrl + 'hoso/uploadProgress/',
-                type: 'POST', dataType: 'json',
-                data: { csrf_token: csrf, files: JSON.stringify(names) }
-            }).done(function (result) {
-                if (generation !== uploadGeneration) return;
-                if (!result || !result.success) {
-                    uploadProgressMessage(result && result.message ? result.message : 'Không thể xem tiến độ xử lý XML.', true);
-                    return;
-                }
-                failures = 0;
-                var remaining = Number(result.remaining) || 0;
-                if (remaining <= 0) {
-                    uploadProgressMessage('Các file đã rời hàng đợi xử lý. Kiểm tra danh sách hồ sơ và kết quả kiểm tra XML.');
-                    refreshUploadedRows();
-                    return;
-                }
-                uploadProgressMessage('Đã đưa file vào hàng đợi. Đang chờ xử lý ' + remaining + '/' + names.length + ' file...');
-                if (++attempts >= 120) {
-                    uploadProgressMessage('Một số file vẫn đang chờ xử lý. Bạn có thể bấm Làm mới danh sách sau.', true);
-                    return;
-                }
-                table.ajax.reload(null, false);
-                uploadPollTimer = window.setTimeout(poll, 2500);
-            }).fail(function () {
-                if (generation !== uploadGeneration) return;
-                if (++failures >= 3) {
-                    uploadProgressMessage('Không thể kiểm tra tiến độ. File đã gửi vẫn đang được xử lý; hãy làm mới danh sách.', true);
-                    return;
-                }
-                uploadPollTimer = window.setTimeout(poll, 3000);
-            });
-        }
-
-        uploadPollTimer = window.setTimeout(poll, 1500);
-    }
-
-    function uploadXmlFiles(fileList) {
-        if (uploading) return;
-        var files = Array.prototype.slice.call(fileList || []);
-        if (!files.length) return;
-        if (files.length > 50) {
-            uploadMessage('Chỉ được tải tối đa 50 file XML trong mỗi lượt.', true);
-            return;
-        }
-
-        window.clearTimeout(uploadPollTimer);
-        uploadGeneration++;
-        uploading = true;
-        $('#hoso-upload-progress').hide();
-        $('#hoso-upload-zone').addClass('is-uploading');
-        $('#hoso-open-upload').prop('disabled', true);
-        var queued = [];
-        var errors = [];
-        var succeeded = 0;
-
-        function finish() {
-            uploading = false;
-            $('#hoso-upload-zone').removeClass('is-uploading');
-            $('#hoso-open-upload').prop('disabled', false);
-            var summary = 'Đã gửi ' + succeeded + '/' + files.length + ' file vào hàng đợi xử lý.';
-            if (errors.length) summary += '\n' + errors.join('\n');
-            uploadMessage(summary, errors.length > 0);
-            if (succeeded) {
-                message('Đã tiếp nhận ' + succeeded + ' file XML vào hàng đợi xử lý nền.');
-                watchUploadedFiles(queued);
-            }
-        }
-
-        function next(index) {
-            if (index === files.length) { finish(); return; }
-            var file = files[index];
-            uploadMessage('Đang gửi file ' + (index + 1) + '/' + files.length + ': ' + file.name);
-            if (!/\.xml$/i.test(file.name || '')) {
-                errors.push(file.name + ': chỉ nhận file .xml.');
-                next(index + 1);
-                return;
-            }
-            if (!file.size || file.size > 5242880) {
-                errors.push(file.name + ': dung lượng phải từ 1 byte đến 5 MB.');
-                next(index + 1);
-                return;
-            }
-
-            var form = new FormData();
-            form.append('xmlFile', file, file.name);
-            form.append('csrf_token', csrf);
-            $.ajax({
-                url: baseUrl + 'hoso/upload/', type: 'POST',
-                data: form, processData: false, contentType: false, dataType: 'json'
-            }).done(function (response) {
-                if (response && response.success) {
-                    succeeded++;
-                    queued.push(response.name || file.name);
-                } else {
-                    errors.push(file.name + ': ' + (response && response.message ? response.message : 'Không thể tải lên.'));
-                }
-            }).fail(function (xhr) {
-                errors.push(file.name + ': ' + (xhr.responseJSON && xhr.responseJSON.message
-                    ? xhr.responseJSON.message : 'Kết nối tải file thất bại.'));
-            }).always(function () { next(index + 1); });
-        }
-
-        next(0);
-    }
-
-    $('#hoso-open-upload').on('click', function () {
-        if (uploading) return;
-        $('#hoso-upload-modal').modal('show');
-    });
-    $('#hoso-xml-files').on('change', function () {
-        uploadXmlFiles(this.files);
-        this.value = ''; // Cho phép chọn lại cùng tên file sau khi tải.
-    });
-    $('#hoso-upload-zone')
-        .on('click', function (event) {
-            if (!uploading && event.target.id !== 'hoso-xml-files') $('#hoso-xml-files').trigger('click');
-        })
-        .on('keydown', function (event) {
-            if (!uploading && (event.key === 'Enter' || event.key === ' ')) {
-                event.preventDefault();
-                $('#hoso-xml-files').trigger('click');
-            }
-        })
-        .on('dragenter dragover', function (event) {
-            event.preventDefault(); event.stopPropagation();
-            if (!uploading) $(this).addClass('is-dragging');
-        })
-        .on('dragleave dragend', function (event) {
-            event.preventDefault(); event.stopPropagation();
-            if (!event.relatedTarget || !$.contains(this, event.relatedTarget)) {
-                $(this).removeClass('is-dragging');
-            }
-        })
-        .on('drop', function (event) {
-            event.preventDefault(); event.stopPropagation();
-            $(this).removeClass('is-dragging');
-            if (!uploading) uploadXmlFiles(event.originalEvent.dataTransfer.files);
-        });
-
-    $('#hoso-table-area')
-        .on('dragenter dragover', function (event) {
-            event.preventDefault(); event.stopPropagation();
-            if (!uploading) $(this).addClass('is-dragging');
-        })
-        .on('dragleave dragend', function (event) {
-            event.preventDefault(); event.stopPropagation();
-            if (!event.relatedTarget || !$.contains(this, event.relatedTarget)) {
-                $(this).removeClass('is-dragging');
-            }
-        })
-        .on('drop', function (event) {
-            event.preventDefault(); event.stopPropagation();
-            $(this).removeClass('is-dragging');
-            if (uploading || !event.originalEvent.dataTransfer.files.length) return;
-            $('#hoso-upload-modal').modal('show');
-            uploadXmlFiles(event.originalEvent.dataTransfer.files);
-        });
-    // Tránh trình duyệt mở file XML khi thả ngoài khu vực nhận file.
-    $(document).on('dragover drop', function (event) {
-        var transfer = event.originalEvent && event.originalEvent.dataTransfer;
-        if (transfer && transfer.types && Array.prototype.indexOf.call(transfer.types, 'Files') !== -1) {
-            event.preventDefault();
-        }
+    window.FileProcessingPopup({
+        idPrefix: 'hoso',
+        trigger: '#hoso-open-upload',
+        dropTarget: '#hoso-table-area',
+        uploadUrl: baseUrl + 'hoso/upload/',
+        progressUrl: baseUrl + 'hoso/uploadProgress/',
+        csrfToken: csrf,
+        fileField: 'xmlFile',
+        beginUrl: baseUrl + 'hoso/beginUploadBatch/',
+        validateFile: function (file) {
+            if (!/\.xml$/i.test(file.name || '')) return 'Chỉ nhận file .xml.';
+            if (!file.size || file.size > 5242880) return 'Dung lượng phải từ 1 byte đến 5 MB.';
+            return '';
+        },
+        onProgress: function () {
+            if (!loadingRows) table.ajax.reload(null, false);
+        },
+        onComplete: refreshUploadedRows
     });
 
     function postDelete(action, data) {
@@ -466,54 +447,62 @@
     }
 
     $('#hoso-table').on('click', '.hoso-delete', function () {
-        if (deletingAll) return;
+        if (deletingAll || loadingRows) return;
         var id = Number($(this).attr('data-id'));
         var rowDate = $(this).attr('data-date');
-        if (!window.confirm('Xóa hồ sơ #' + id + ' khỏi khoa của bạn? File sẽ được chuyển vào thư mục deleted.')) return;
-        postDelete('delete', { id: id, date: rowDate }).done(function (response) {
-            message(response.message || 'Đã thực hiện thao tác.', !response.success);
-            table.ajax.reload(null, false);
-        }).fail(function () { message('Không thể xóa hồ sơ.', true); });
-    });
-
-    $('#hoso-delete-all').on('click', function () {
-        if (deletingAll || loadingRows || searchText()) return;
-        var count = currentRows.filter(function (row) { return !row.da_day_cong; }).length;
-        var date = selectedDate();
-        if (!count || !window.confirm('Xóa TẤT CẢ hồ sơ CHƯA ĐẨY CỔNG thuộc khoa của bạn cập nhật ngày ' + date + '?\n\nFile sẽ được chuyển vào thư mục deleted.')) return;
+        if (!window.confirm('Xóa hồ sơ #' + id + '? File sẽ được chuyển vào thư mục deleted.')) return;
         deletingAll = true;
         updateCounts();
-        var deletedTotal = 0;
-        var button = $('#hoso-delete-all');
-
-        function finish(result, failed) {
+        postDelete('delete', { id: id, date: rowDate }).done(function (response) {
+            message(response.message || 'Đã thực hiện thao tác.', !response.success);
+        }).fail(function () { message('Không thể xóa hồ sơ.', true); }).always(function () {
             deletingAll = false;
-            button.html('<i class="fa fa-trash"></i> Xóa tất cả (ngày đã chọn)');
-            message(result, failed);
+            table.ajax.reload(null, false);
+        });
+    });
+
+    $('#hoso-table').on('change', '.hoso-select', updateSelectionControls);
+    $('#hoso-table-area').on('change', '.dataTables_scrollHead .hoso-select-all', function () {
+        if (deletingAll || loadingRows) return;
+        selectableRows().prop('checked', this.checked);
+        updateSelectionControls();
+    });
+
+    $('#hoso-delete-selected').on('click', function () {
+        if (deletingAll || loadingRows) return;
+        var items = selectableRows().filter(':checked').map(function () {
+            return { id: Number($(this).attr('data-id')), date: $(this).attr('data-date') };
+        }).get();
+        if (!items.length || !window.confirm('Xóa ' + items.length + ' hồ sơ đã chọn?\n\nFile sẽ được chuyển vào thư mục deleted.')) return;
+        deletingAll = true;
+        updateCounts();
+        var deleted = 0;
+        var failed = 0;
+        var offset = 0;
+
+        function finish(error) {
+            deletingAll = false;
+            var result = 'Đã xóa ' + deleted + '/' + items.length + ' hồ sơ đã chọn.';
+            if (failed) result += ' Không thể xóa ' + failed + ' hồ sơ.';
+            if (error) result += ' ' + error;
+            message(result, !!error || failed > 0);
             table.ajax.reload(null, false);
         }
 
         function nextBatch() {
-            if (selectedDate() !== date) {
-                finish('Đã xóa ' + deletedTotal + ' hồ sơ. Ngày lọc đã thay đổi, thao tác dừng.', true);
-                return;
-            }
-            button.text('Đang xóa... ' + deletedTotal);
-            postDelete('deleteAll').done(function (response) {
-                deletedTotal += Number(response.deleted) || 0;
+            var batch = items.slice(offset, offset + 100);
+            postDelete('deleteMany', { items: JSON.stringify(batch) }).done(function (response) {
+                deleted += Number(response.deleted) || 0;
                 if (!response.success) {
-                    finish('Đã xóa ' + deletedTotal + ' hồ sơ. ' + (response.message || 'Xóa chưa hoàn tất.'), true);
+                    finish(response.message || 'Xóa chưa hoàn tất.');
                     return;
                 }
-                if (response.done) {
-                    finish('Đã xóa ' + deletedTotal + ' hồ sơ chưa đẩy cổng của khoa trong ngày ' + date + '.');
-                } else if (Number(response.deleted) > 0) {
-                    nextBatch();
-                } else {
-                    finish('Không thể tiếp tục xóa. Vui lòng làm mới và thử lại.', true);
-                }
+                failed += Array.isArray(response.failed) ? response.failed.length : 0;
+                offset += batch.length;
+                if (offset < items.length) nextBatch();
+                else finish();
             }).fail(function () {
-                finish('Đã xóa ' + deletedTotal + ' hồ sơ. Kết nối gián đoạn, vui lòng tải lại để kiểm tra.', true);
+                finish('Kết nối gián đoạn, vui lòng tải lại để kiểm tra.');
             });
         }
         nextBatch();

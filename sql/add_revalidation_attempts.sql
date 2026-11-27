@@ -1,0 +1,2 @@
+ALTER TABLE `file`
+    ADD COLUMN IF NOT EXISTS `revalidation_attempts` INT UNSIGNED NOT NULL DEFAULT 0;

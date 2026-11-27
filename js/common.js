@@ -1,3 +1,78 @@
+// Theo dõi các file đã được tiếp nhận vào hàng đợi XML.
+window.XmlUploadProgress = (function ($) {
+    function request(url, data, names) {
+        function fetchPart(part) {
+            var payload = $.extend({}, data);
+            if (part.length) payload.files = JSON.stringify(part);
+            return $.ajax({ url: url, type: 'POST', dataType: 'json', timeout: 15000, data: payload });
+        }
+        if (names.length <= 100) return fetchPart(names);
+
+        // API chỉ nhận tối đa 100 tên file trong mỗi lần kiểm tra.
+        var result = $.Deferred();
+        var remaining = 0;
+        function next(offset) {
+            var part = names.slice(offset, offset + 100);
+            fetchPart(part).done(function (response) {
+                var count = response && response.remaining;
+                if (!response || !response.success || count === null || count === undefined || count === ''
+                    || !Number.isSafeInteger(Number(count)) || Number(count) < 0 || Number(count) > part.length) {
+                    result.reject();
+                    return;
+                }
+                remaining += Number(count);
+                if (offset + part.length < names.length) {
+                    next(offset + part.length);
+                    return;
+                }
+                if (response.statistics) {
+                    if (response.statistics.total === null || response.statistics.total === undefined || response.statistics.total === ''
+                        || !Number.isSafeInteger(Number(response.statistics.total)) || Number(response.statistics.total) < Number(count)) {
+                        result.reject();
+                        return;
+                    }
+                    response.statistics.total = Number(response.statistics.total) - Number(count) + remaining;
+                    response.statistics.processing = remaining;
+                }
+                response.remaining = remaining;
+                result.resolve(response);
+            }).fail(function () { result.reject(); });
+        }
+        next(0);
+        return result.promise();
+    }
+
+    function render(selector, total, remaining) {
+        var panel = $(selector);
+        var known = remaining !== null;
+        var completed = known && remaining === 0;
+        var processed = known ? total - remaining : 0;
+        var percent = known ? Math.floor(processed * 100 / total) : 0;
+        panel.removeClass('alert-info alert-warning alert-success')
+            .addClass(completed ? 'alert-success' : 'alert-info').show();
+        panel.find('.xml-worker-status').text(completed
+            ? 'Hàng đợi XML đã xử lý xong. Vui lòng kiểm tra kết quả hồ sơ.'
+            : (known ? 'Worker đang xử lý hồ sơ XML' : 'Đã tiếp nhận XML. Đang cập nhật tiến độ xử lý...'));
+        panel.find('.xml-worker-counts').text('Tổng tiếp nhận: ' + total
+            + ' | Đã rời hàng đợi: ' + (known ? processed : '—')
+            + ' | Còn đang xử lý: ' + (known ? remaining : '—'));
+        var progress = panel.find('.progress');
+        if (known) progress.attr('aria-valuenow', percent);
+        else progress.removeAttr('aria-valuenow');
+        panel.find('.progress-bar').css('width', (known ? percent : 100) + '%')
+            .toggleClass('progress-bar-striped active', !completed)
+            .toggleClass('progress-bar-success', completed).text(known ? percent + '%' : '');
+    }
+
+    function retry(selector) {
+        var panel = $(selector);
+        panel.removeClass('alert-info alert-success').addClass('alert-warning').show();
+        panel.find('.xml-worker-status').text('Tạm thời chưa cập nhật được tiến độ. Đang tự kết nối lại...');
+    }
+
+    return { request: request, render: render, retry: retry };
+})(jQuery);
+
 jQuery(function($){
 	fieldsDay = ['typeDate']; 
 	fieldsNumber = ['typeNumber'];
@@ -15,7 +90,25 @@ jQuery(function($){
 		initEmail();
 		initValidate();
 		
-		setInterval(checkSession, 10000);	
+		var sessionTimer = null;
+		var sessionChecking = false;
+		function scheduleSessionCheck(delay) {
+			window.clearTimeout(sessionTimer);
+			if (!document.hidden) sessionTimer = window.setTimeout(runSessionCheck, delay);
+		}
+		function runSessionCheck() {
+			if (document.hidden || sessionChecking) return;
+			sessionChecking = true;
+			checkSession().always(function () {
+				sessionChecking = false;
+				scheduleSessionCheck(60000 + Math.random() * 10000);
+			});
+		}
+		document.addEventListener('visibilitychange', function () {
+			window.clearTimeout(sessionTimer);
+			if (!document.hidden) runSessionCheck();
+		});
+		scheduleSessionCheck(60000 + Math.random() * 10000);
 		//focus select all text
 		$('body').on('focus', 'input', function() { 
 			if(!$(this).is(objFocus)){
@@ -860,11 +953,12 @@ function deleteData (table, row, url, msg){
 }
 
 function checkSession (){			
-	url = $("#ULocal").val()+'refreshSession/';
-	$.ajax({
+	var url = $("#ULocal").val()+'refreshSession/';
+	return $.ajax({
 		url: url,		
 		type: 'POST',		
 		cache: false,
+		timeout: 15000,
 		success : function(json) {
 			if(json!=""){
 				alert(json);

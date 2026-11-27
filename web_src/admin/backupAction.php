@@ -40,18 +40,27 @@ class backupAction
 
     private function downloadBackup(BackupRestorePeer $peer)
     {
-        $backup = $peer->backup();
-        $filename = _DATABASE_NAME_ . '-' . date('Y-m-d-H-i-s') . '.sql';
-        while (ob_get_level() > 0) {
-            ob_end_clean();
+        if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        $stream = tmpfile();
+        if (!$stream) throw new RuntimeException('Cannot open temporary backup file.');
+        try {
+            $peer->backupToStream($stream);
+            $size = fstat($stream);
+            if ($size === false || !rewind($stream)) {
+                throw new RuntimeException('Cannot read database backup.');
+            }
+            $filename = _DATABASE_NAME_ . '-' . date('Y-m-d-H-i-s') . '.sql';
+            while (ob_get_level() > 0) ob_end_clean();
+            header('Content-Type: application/sql; charset=utf-8');
+            header('Content-Disposition: attachment; filename="' . $filename . '"');
+            header('Content-Length: ' . $size['size']);
+            header('Cache-Control: private, no-store');
+            header('X-Content-Type-Options: nosniff');
+            fpassthru($stream);
+            return null;
+        } finally {
+            fclose($stream);
         }
-        header('Content-Type: application/sql; charset=utf-8');
-        header('Content-Disposition: attachment; filename="' . $filename . '"');
-        header('Content-Length: ' . strlen($backup));
-        header('Cache-Control: private, no-store');
-        header('X-Content-Type-Options: nosniff');
-        echo $backup;
-        return null;
     }
 
     private function restoreUpload(BackupRestorePeer $peer)
@@ -85,11 +94,22 @@ class backupAction
             throw new RuntimeException('Không thể lưu file phục hồi.');
         }
 
-        $safetyBackup = $peer->backup();
-        $safetyPath = $restoreRoot . DIRECTORY_SEPARATOR
-            . _DATABASE_NAME_ . '-before-restore-' . date('Ymd-His') . '.sql';
-        if (file_put_contents($safetyPath, $safetyBackup, LOCK_EX) === false) {
-            throw new RuntimeException('Không thể tạo bản sao lưu an toàn trước khi phục hồi.');
+        $safetyPath = $restoreRoot . DIRECTORY_SEPARATOR . _DATABASE_NAME_
+            . '-before-restore-' . date('Ymd-His') . '-' . bin2hex(random_bytes(4)) . '.sql';
+        $partialPath = $safetyPath . '.partial';
+        $stream = fopen($partialPath, 'xb');
+        if (!$stream) throw new RuntimeException('Cannot open safety backup file.');
+        try {
+            try {
+                $peer->backupToStream($stream);
+            } finally {
+                fclose($stream);
+            }
+            if (!rename($partialPath, $safetyPath)) {
+                throw new RuntimeException('Cannot finalize safety backup.');
+            }
+        } finally {
+            if (is_file($partialPath)) @unlink($partialPath);
         }
 
         return $peer->restore($storedName);

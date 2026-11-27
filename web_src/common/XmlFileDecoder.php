@@ -1,5 +1,13 @@
 <?php
 
+class XmlIdentityException extends RuntimeException
+{
+}
+
+class XmlContentException extends RuntimeException
+{
+}
+
 class XmlFileDecoder
 {
     // ---------------------------------------------------------------------
@@ -91,7 +99,7 @@ class XmlFileDecoder
         $danhSachNodes = $document->xpath('//*[local-name()="DANHSACHHOSO"]');
 
         if (!$danhSachNodes || !isset($danhSachNodes[0])) {
-            throw new RuntimeException('Không tìm thấy DANHSACHHOSO trong file XML.');
+            throw new XmlContentException('Không tìm thấy DANHSACHHOSO trong file XML.');
         }
 
         // Một số file giám định chứa DANHSACHHOSO lồng nhau: thẻ ngoài
@@ -106,14 +114,14 @@ class XmlFileDecoder
             }
         }
         if (!$hoSoNodes) {
-            throw new RuntimeException('DANHSACHHOSO không có phần tử HOSO.');
+            throw new XmlContentException('DANHSACHHOSO không có phần tử HOSO.');
         }
 
         $decodedHoSo = array();
         foreach ($hoSoNodes as $hoSoIndex => $hoSoNode) {
             $fileNodes = self::childrenByName($hoSoNode, 'FILEHOSO');
             if (!$fileNodes) {
-                throw new RuntimeException('HOSO thứ ' . ($hoSoIndex + 1) . ' không có FILEHOSO.');
+                throw new XmlContentException('HOSO thứ ' . ($hoSoIndex + 1) . ' không có FILEHOSO.');
             }
 
             $decodedFiles = array();
@@ -124,7 +132,7 @@ class XmlFileDecoder
                 $base64 = isset($contentNodes[0]) ? preg_replace('/\s+/', '', (string) $contentNodes[0]) : '';
 
                 if ($type === '' || $base64 === '') {
-                    throw new RuntimeException(
+                    throw new XmlContentException(
                         'FILEHOSO thứ ' . ($fileIndex + 1) . ' trong HOSO thứ ' . ($hoSoIndex + 1)
                         . ' thiếu LOAIHOSO hoặc NOIDUNGFILE.'
                     );
@@ -132,7 +140,7 @@ class XmlFileDecoder
 
                 $decodedXml = base64_decode($base64, true);
                 if ($decodedXml === false || trim($decodedXml) === '') {
-                    throw new RuntimeException('NOIDUNGFILE của loại ' . $type . ' không phải Base64 hợp lệ.');
+                    throw new XmlContentException('NOIDUNGFILE của loại ' . $type . ' không phải Base64 hợp lệ.');
                 }
 
                 $decodedDocument = self::loadXml(
@@ -179,13 +187,20 @@ class XmlFileDecoder
         $values = array_values(array_unique(array_filter(array_map('trim', $values), 'strlen')));
 
         if (empty($values)) {
-            throw new RuntimeException('Không tìm thấy MA_LK trong nội dung hồ sơ đã giải mã.');
+            throw new XmlIdentityException('Không tìm thấy MA_LK trong nội dung hồ sơ đã giải mã.');
         }
         if (count($values) > 1) {
-            throw new RuntimeException('Các FILEHOSO có MA_LK không đồng nhất.');
+            throw new XmlIdentityException('Các FILEHOSO có MA_LK không đồng nhất.');
         }
 
         return $values[0];
+    }
+
+    public static function assertMaLkMatches(array $decodedContent, $expectedMaLk)
+    {
+        if (self::extractMaLk($decodedContent) !== (string) $expectedMaLk) {
+            throw new XmlIdentityException('MA_LK trong XML không khớp với hồ sơ đã lưu.');
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -318,7 +333,7 @@ class XmlFileDecoder
         $detail = !empty($errors)
             ? trim($errors[0]->message) . ' (dòng ' . $errors[0]->line . ')'
             : 'không thể phân tích XML';
-        throw new RuntimeException($errorPrefix . ': ' . $detail . '.');
+        throw new XmlContentException($errorPrefix . ': ' . $detail . '.');
     }
 
     private static function elementToArray(SimpleXMLElement $element)

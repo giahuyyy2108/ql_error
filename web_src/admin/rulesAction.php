@@ -169,6 +169,9 @@ class rulesAction
             'is_active' => $this->request->getParameter('is_active', false) === '1' ? 1 : 0
         );
 
+        if ($rule['rule_type'] === 'MULTI_VALUE' && $rule['error_message'] === '') {
+            $rule['error_message'] = 'Cấu hình trường nhiều giá trị';
+        }
         if ($rule['file_type'] === '' || $rule['field_name'] === '' || $rule['display_name'] === ''
             || $rule['rule_type'] === '' || $rule['error_message'] === '') {
             throw new RuntimeException('Vui lòng nhập đầy đủ các trường bắt buộc.');
@@ -187,10 +190,26 @@ class rulesAction
         if ($supportedRule['requires_value'] === 1 && $rule['rule_value'] === '') {
             throw new RuntimeException('Loại rule ' . $rule['rule_type'] . ' bắt buộc phải có giá trị cấu hình.');
         }
+        if ($rule['rule_type'] === 'MULTI_VALUE'
+            && ($rule['rule_value'] === '' || strlen($rule['rule_value']) > 32)) {
+            throw new RuntimeException('MULTI_VALUE cần từ 1 đến 32 byte ký tự phân cách.');
+        }
+        if ($rule['rule_type'] === 'VTYT_HAS_DVKT' && $rule['rule_value'] !== '') {
+            $config = json_decode($rule['rule_value'], true);
+            if (!is_array($config)) {
+                throw new RuntimeException('VTYT_HAS_DVKT cần cấu hình JSON hợp lệ.');
+            }
+            foreach (array('service_field', 'material_field', 'package_field', 'service_display_name') as $key) {
+                if (array_key_exists($key, $config) && (!is_string($config[$key]) || trim($config[$key]) === '')) {
+                    throw new RuntimeException($key . ' phải là chuỗi khác rỗng.');
+                }
+            }
+        }
         if (in_array($rule['rule_type'], array(
             'FIELD_COMPARE', 'CONDITIONAL_FIELD', 'CROSS_FILE_REQUIRED_BY_KEY',
             'TABLE_EXISTS', 'API', 'SUBSTRING',
-            'CCCD_GENDER_CENTURY', 'FORMULA'
+            'CCCD_GENDER_CENTURY', 'FORMULA', 'SEQUENTIAL_FORMULA',
+            'TABLE_MATCH_REQUIRED', 'CROSS_FILE_ANY_MATCH'
         ), true)) {
             $config = json_decode($rule['rule_value'], true);
             if (!is_array($config)) {
@@ -214,6 +233,43 @@ class rulesAction
                     throw new RuntimeException(
                         'CROSS_FILE_REQUIRED_BY_KEY cần có source_key và đầy đủ cấu hình when_match.'
                     );
+                }
+                if (array_key_exists('message_fields', $config)) {
+                    if (!is_array($config['message_fields'])) {
+                        throw new RuntimeException('message_fields phải là JSON object.');
+                    }
+                    foreach ($config['message_fields'] as $placeholder => $field) {
+                        if (!preg_match('/^[A-Za-z0-9_]+$/', (string) $placeholder)
+                            || !is_string($field) || trim($field) === '') {
+                            throw new RuntimeException('message_fields cần ánh xạ tên biến đến tên trường XML.');
+                        }
+                    }
+                }
+            }
+            if ($rule['rule_type'] === 'TABLE_MATCH_REQUIRED') {
+                if (empty($config['source_field'])) {
+                    throw new RuntimeException('TABLE_MATCH_REQUIRED cần có source_field.');
+                }
+                TableLookupService::normalizeConfig($config);
+            }
+            if ($rule['rule_type'] === 'SEQUENTIAL_FORMULA') {
+                foreach (array('group_field', 'order_field', 'amount_field', 'group_value', 'first_value', 'next_percent') as $key) {
+                    if (!isset($config[$key]) || $config[$key] === '') {
+                        throw new RuntimeException('SEQUENTIAL_FORMULA cần có ' . $key . '.');
+                    }
+                }
+                if (!is_numeric($config['first_value']) || !is_numeric($config['next_percent'])) {
+                    throw new RuntimeException('first_value và next_percent phải là số.');
+                }
+            }
+            if ($rule['rule_type'] === 'CROSS_FILE_ANY_MATCH') {
+                if (empty($config['target_file_type'])) {
+                    throw new RuntimeException('CROSS_FILE_ANY_MATCH cần có target_file_type.');
+                }
+                foreach (array('target_fields', 'when_values', 'expected_values') as $key) {
+                    if (empty($config[$key]) || !is_array($config[$key])) {
+                        throw new RuntimeException($key . ' phải là mảng JSON khác rỗng.');
+                    }
                 }
             }
             if ($rule['rule_type'] === 'TABLE_EXISTS') {
@@ -281,6 +337,14 @@ class rulesAction
                     if (isset($config[$valueKey]) && !is_array($config[$valueKey])) {
                         throw new RuntimeException($valueKey . ' phải là một mảng JSON.');
                     }
+                }
+                foreach (array('min_century', 'max_century', 'base_century', 'century_step', 'male_offset', 'female_offset') as $key) {
+                    if (isset($config[$key]) && filter_var($config[$key], FILTER_VALIDATE_INT) === false) {
+                        throw new RuntimeException($key . ' phải là số nguyên.');
+                    }
+                }
+                if (($config['min_century'] ?? 19) > ($config['max_century'] ?? 23)) {
+                    throw new RuntimeException('min_century không được lớn hơn max_century.');
                 }
             }
             if ($rule['rule_type'] === 'FORMULA') {

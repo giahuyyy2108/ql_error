@@ -5,10 +5,6 @@ class XmlRulesValidator
     // validate() là đầu vào duy nhất của validator. Các helper bên dưới được
     // nhóm theo: chuẩn hóa rule -> tìm field -> rule đặc thù -> tạo kết quả.
 
-    private static $multiValueFields = array(
-        'MA_BENH_KT' => true
-    );
-
     public static function validate(array $decodedContent, array $rules, $apiService = null, $tableLookupService = null)
     {
         $rulesByType = array();
@@ -24,6 +20,7 @@ class XmlRulesValidator
         }
         $requiredFieldsByType = self::collectRequiredFields($rulesByType);
         $nullableFieldsByType = self::collectNullableFields($rulesByType);
+        $multiValueFields = self::collectMultiValueFields($rulesByType);
 
         $results = array();
         $hoSoList = isset($decodedContent['DANHSACHHOSO']['HOSO'])
@@ -32,7 +29,7 @@ class XmlRulesValidator
 
         foreach ($hoSoList as $hoSoIndex => $hoSo) {
             $fileList = isset($hoSo['FILEHOSO']) ? $hoSo['FILEHOSO'] : array();
-            $fileContexts = self::buildFileContexts($fileList, $requiredFieldsByType);
+            $fileContexts = self::buildFileContexts($fileList, $requiredFieldsByType, $multiValueFields);
             foreach ($fileList as $fileIndex => $file) {
                 $fileType = isset($file['LOAIHOSO']) ? strtoupper($file['LOAIHOSO']) : '';
                 $errors = array();
@@ -45,6 +42,10 @@ class XmlRulesValidator
                         ? $fieldIndex[$rule['field_name']] : array();
                     $ruleType = strtoupper(trim($rule['rule_type']));
                     $isNullable = isset($nullableFieldsByType[$fileType][$rule['field_name']]);
+
+                    if ($ruleType === 'MULTI_VALUE') {
+                        continue;
+                    }
 
                     if ($ruleType === 'NULLABLE') {
                         foreach ($matches as $match) {
@@ -343,14 +344,17 @@ class XmlRulesValidator
                 if (!in_array($ruleType, array(
                     'FIELD_COMPARE', 'CONDITIONAL_FIELD', 'CROSS_FILE_REQUIRED_BY_KEY',
                     'CCCD_GENDER_CENTURY', 'API', 'SUBSTRING',
-                    'TABLE_EXISTS', 'TABLE_MATCH_REQUIRED', 'VTYT_HAS_DVKT', 'CROSS_FILE_ANY_MATCH'
+                    'TABLE_EXISTS', 'TABLE_MATCH_REQUIRED', 'VTYT_HAS_DVKT', 'CROSS_FILE_ANY_MATCH',
+                    'SEQUENTIAL_FORMULA'
                 ), true)) {
                     continue;
                 }
 
                 if ($ruleType === 'VTYT_HAS_DVKT') {
-                    self::addRequiredField($required, $fileType, 'MA_DICH_VU');
-                    self::addRequiredField($required, $fileType, 'MA_VAT_TU');
+                    $config = self::vtytConfig($rule);
+                    foreach (array('service_field', 'material_field', 'package_field') as $key) {
+                        self::addRequiredField($required, $fileType, $config[$key]);
+                    }
                     continue;
                 }
 
@@ -359,7 +363,11 @@ class XmlRulesValidator
                     continue;
                 }
 
-                if ($ruleType === 'FIELD_COMPARE' && !empty($config['other_field'])) {
+                if ($ruleType === 'SEQUENTIAL_FORMULA') {
+                    foreach (array('group_field', 'order_field', 'amount_field') as $key) {
+                        if (!empty($config[$key])) self::addRequiredField($required, $fileType, $config[$key]);
+                    }
+                } elseif ($ruleType === 'FIELD_COMPARE' && !empty($config['other_field'])) {
                     $targetType = !empty($config['other_file_type'])
                         ? strtoupper($config['other_file_type']) : $fileType;
                     self::addRequiredField($required, $targetType, $config['other_field']);
@@ -389,7 +397,9 @@ class XmlRulesValidator
                     if (!empty($when['field'])) {
                         self::addRequiredField($required, $targetType, $when['field']);
                     }
-                    self::addRequiredField($required, $targetType, 'TEN_DICH_VU');
+                    foreach (self::crossFileMessageFields($config) as $field) {
+                        self::addRequiredField($required, $targetType, $field);
+                    }
                 } elseif ($ruleType === 'SUBSTRING' && !empty($config['when']['field'])) {
                     $targetType = !empty($config['when']['file_type'])
                         ? strtoupper($config['when']['file_type']) : $fileType;
@@ -447,7 +457,20 @@ class XmlRulesValidator
         $required[$fileType][$fieldName] = true;
     }
 
-    private static function buildFileContexts(array $fileList, array $requiredFieldsByType)
+    private static function collectMultiValueFields(array $rulesByType)
+    {
+        $fields = array();
+        foreach ($rulesByType as $fileType => $rules) {
+            foreach ($rules as $rule) {
+                if (strtoupper(trim($rule['rule_type'])) !== 'MULTI_VALUE') continue;
+                $separator = (string) $rule['rule_value'];
+                if ($separator !== '') $fields[$fileType][$rule['field_name']] = $separator;
+            }
+        }
+        return $fields;
+    }
+
+    private static function buildFileContexts(array $fileList, array $requiredFieldsByType, array $multiValueFields)
     {
         $contexts = array();
         foreach ($fileList as $fileIndex => $file) {
@@ -457,14 +480,14 @@ class XmlRulesValidator
             $required = isset($requiredFieldsByType[$fileType])
                 ? $requiredFieldsByType[$fileType] : array();
             if (!empty($required)) {
-                self::indexFields($content, $required, '', $fields);
+                self::indexFields($content, $required, '', $fields, $multiValueFields[$fileType] ?? array());
             }
             $contexts[$fileIndex] = array('file_type' => $fileType, 'fields' => $fields);
         }
         return $contexts;
     }
 
-    private static function indexFields($data, array $required, $path, array &$fields)
+    private static function indexFields($data, array $required, $path, array &$fields, array $multiValueFields)
     {
         if (!is_array($data)) {
             return;
@@ -480,8 +503,8 @@ class XmlRulesValidator
                 if (!isset($fields[$key])) {
                     $fields[$key] = array();
                 }
-                if (isset(self::$multiValueFields[$key])) {
-                    $values = self::splitMultiValueField($value);
+                if (isset($multiValueFields[$key])) {
+                    $values = self::splitMultiValueField($value, $multiValueFields[$key]);
                     foreach ($values as $itemIndex => $itemValue) {
                         $fields[$key][] = array(
                             'path' => $currentPath,
@@ -494,12 +517,12 @@ class XmlRulesValidator
                 }
             }
             if (is_array($value)) {
-                self::indexFields($value, $required, $currentPath, $fields);
+                self::indexFields($value, $required, $currentPath, $fields, $multiValueFields);
             }
         }
     }
 
-    private static function splitMultiValueField($value)
+    private static function splitMultiValueField($value, $separators)
     {
         $sourceValues = is_array($value) ? $value : array($value);
         $result = array();
@@ -507,7 +530,7 @@ class XmlRulesValidator
             if (!is_scalar($sourceValue)) {
                 continue;
             }
-            $parts = preg_split('/\s*[;,|]\s*/u', trim((string) $sourceValue));
+            $parts = preg_split('/[' . preg_quote($separators, '/') . ']/u', trim((string) $sourceValue));
             foreach ($parts as $part) {
                 $part = trim($part);
                 if ($part !== '') {
@@ -550,24 +573,23 @@ class XmlRulesValidator
             return;
         }
 
+        $errorsByPath = array();
         foreach ($ruleErrors as $error) {
             if (!isset($error['message']) || $error['message'] !== $rule['error_message']) {
                 return;
+            }
+            if (isset($error['path'])) {
+                $pathKey = 'p:' . $error['path'];
+                $valueKey = array_key_exists('value', $error) ? 'v:' . (string) $error['value'] : '*';
+                $errorsByPath[$pathKey][$valueKey] = true;
             }
         }
 
         $targets = $firstOnly ? array($matches[0]) : $matches;
         foreach ($targets as $match) {
-            $hasError = false;
-            foreach ($ruleErrors as $error) {
-                $samePath = isset($error['path']) && $error['path'] === $match['path'];
-                $sameValue = !array_key_exists('value', $error)
-                    || (string) $error['value'] === (is_scalar($match['value']) ? (string) $match['value'] : '');
-                if ($samePath && $sameValue) {
-                    $hasError = true;
-                    break;
-                }
-            }
+            $pathKey = 'p:' . $match['path'];
+            $valueKey = 'v:' . (is_scalar($match['value']) ? (string) $match['value'] : '');
+            $hasError = isset($errorsByPath[$pathKey]['*']) || isset($errorsByPath[$pathKey][$valueKey]);
             if (!$hasError) {
                 $lookupResult = isset($lookupResults[$match['path']]) ? $lookupResults[$match['path']] : null;
                 $validFields[] = self::makeValid($rule, $match['path'], $match['value'], $lookupResult);
@@ -836,6 +858,12 @@ class XmlRulesValidator
             !empty($config['other_file_type']) ? $config['other_file_type'] : null,
             $config['other_field']
         );
+        $otherByPath = array();
+        foreach ($otherMatches as $otherMatch) {
+            if (isset($otherMatch['path'])) {
+                $otherByPath['p:' . $otherMatch['path']][] = $otherMatch;
+            }
+        }
         $errors = array();
         foreach ($matches as $match) {
             if (!self::compareValues(
@@ -848,9 +876,7 @@ class XmlRulesValidator
                 continue;
             }
             $sameRowPath = preg_replace('/\.[^.]+$/', '.' . $config['other_field'], $match['path']);
-            $rowMatches = array_values(array_filter($otherMatches, function ($otherMatch) use ($sameRowPath) {
-                return isset($otherMatch['path']) && $otherMatch['path'] === $sameRowPath;
-            }));
+            $rowMatches = $otherByPath['p:' . $sameRowPath] ?? array();
             if (empty($rowMatches) && count($otherMatches) === 1) {
                 $rowMatches = $otherMatches;
             }
@@ -889,17 +915,25 @@ class XmlRulesValidator
         $groupMatches = isset($fieldIndex[$config['group_field']]) ? $fieldIndex[$config['group_field']] : array();
         $orderMatches = isset($fieldIndex[$config['order_field']]) ? $fieldIndex[$config['order_field']] : array();
         $amountMatches = isset($fieldIndex[$config['amount_field']]) ? $fieldIndex[$config['amount_field']] : array();
+        $ordersByParent = array();
+        foreach ($orderMatches as $item) {
+            $parent = 'p:' . preg_replace('/\.[^.]+$/', '', $item['path']);
+            if (!isset($ordersByParent[$parent])) {
+                $ordersByParent[$parent] = $item;
+            }
+        }
+        $amountsByParent = array();
+        foreach ($amountMatches as $item) {
+            $parent = 'p:' . preg_replace('/\.[^.]+$/', '', $item['path']);
+            if (!isset($amountsByParent[$parent])) {
+                $amountsByParent[$parent] = $item;
+            }
+        }
         foreach ($groupMatches as $group) {
             if ((string) $group['value'] !== (string) $config['group_value']) continue;
-            $parent = preg_replace('/\.[^.]+$/', '', $group['path']);
-            $order = array_values(array_filter($orderMatches, function ($item) use ($parent) {
-                return preg_replace('/\.[^.]+$/', '', $item['path']) === $parent;
-            }));
-            $amount = array_values(array_filter($amountMatches, function ($item) use ($parent) {
-                return preg_replace('/\.[^.]+$/', '', $item['path']) === $parent;
-            }));
-            if (!$order || !$amount) continue;
-            $groups[] = array('order' => $order[0], 'amount' => $amount[0]);
+            $parent = 'p:' . preg_replace('/\.[^.]+$/', '', $group['path']);
+            if (!isset($ordersByParent[$parent], $amountsByParent[$parent])) continue;
+            $groups[] = array('order' => $ordersByParent[$parent], 'amount' => $amountsByParent[$parent]);
         }
         usort($groups, function ($a, $b) { return strcmp((string) $a['order']['value'], (string) $b['order']['value']); });
         $errors = array();
@@ -1005,6 +1039,12 @@ class XmlRulesValidator
         return false;
     }
 
+    private static function crossFileMessageFields(array $config)
+    {
+        return isset($config['message_fields']) && is_array($config['message_fields'])
+            ? $config['message_fields'] : array('TEN_DICH_VU' => 'TEN_DICH_VU');
+    }
+
     private static function validateCrossFileRequiredByKey(
         array $rule,
         array $matches,
@@ -1044,25 +1084,15 @@ class XmlRulesValidator
             $when['file_type'],
             $when['field']
         );
-        $targetNames = self::indexedMatches(
-            $fileContexts,
-            $currentFileIndex,
-            $when['file_type'],
-            'TEN_DICH_VU'
-        );
-        $serviceNamesByKey = array();
-        $targetParentsByKey = array();
-        foreach ($targetKeys as $targetKey) {
-            if (!is_scalar($targetKey['value'])) continue;
-            $targetParentsByKey[trim((string) $targetKey['value'])] = self::parentPath($targetKey['path']);
-        }
-        foreach ($targetNames as $targetName) {
-            if (!is_scalar($targetName['value'])) continue;
-            $name = trim((string) $targetName['value']);
-            if ($name === '') continue;
-            $nameParent = self::parentPath($targetName['path']);
-            foreach ($targetParentsByKey as $targetKeyValue => $targetParent) {
-                if ($targetParent === $nameParent) $serviceNamesByKey[$targetKeyValue] = $name;
+        $messageValuesByParent = array();
+        foreach (self::crossFileMessageFields($config) as $placeholder => $field) {
+            $values = self::indexedMatches($fileContexts, $currentFileIndex, $when['file_type'], $field);
+            foreach ($values as $match) {
+                if (!is_scalar($match['value'])) continue;
+                $value = trim((string) $match['value']);
+                if ($value !== '') {
+                    $messageValuesByParent[self::parentPath($match['path'])][$placeholder] = $value;
+                }
             }
         }
 
@@ -1079,7 +1109,7 @@ class XmlRulesValidator
                     null
                 )) {
                     $key = is_scalar($targetKey['value']) ? trim((string) $targetKey['value']) : '';
-                    if ($key !== '') $qualifyingKeys[$key] = true;
+                    if ($key !== '') $qualifyingKeys[$key] = $messageValuesByParent[$targetParent] ?? array();
                 }
                 break;
             }
@@ -1106,11 +1136,7 @@ class XmlRulesValidator
                 $error = self::makeError($rule, $path, $requiredValue);
                 $error['key_field'] = $config['source_key'];
                 $error['key_value'] = $key;
-                if (isset($serviceNamesByKey[$key])) {
-                    $serviceName = $serviceNamesByKey[$key];
-                    $error['message'] = str_replace('{TEN_DICH_VU}', $serviceName, $error['message']);
-                    $error['service_name'] = $serviceName;
-                }
+                self::applyCrossFileMessageValues($error, $qualifyingKeys[$key]);
                 $errors[] = $error;
             }
         }
@@ -1126,6 +1152,7 @@ class XmlRulesValidator
                 $error['key_field'] = $config['source_key'];
                 $error['key_value'] = $key;
                 $error['source_missing'] = true;
+                self::applyCrossFileMessageValues($error, $qualifyingKeys[$key]);
                 $errors[] = $error;
             }
         }
@@ -1139,23 +1166,50 @@ class XmlRulesValidator
         return $position === false ? '' : substr($path, 0, $position);
     }
 
+    private static function applyCrossFileMessageValues(array &$error, array $values)
+    {
+        $replacements = array();
+        foreach ($values as $placeholder => $value) {
+            $replacements['{' . $placeholder . '}'] = $value;
+        }
+        if ($replacements) $error['message'] = strtr($error['message'], $replacements);
+        // Preserve the metadata consumed by existing reports.
+        if (isset($values['TEN_DICH_VU'])) $error['service_name'] = $values['TEN_DICH_VU'];
+    }
+
+    private static function vtytConfig(array $rule)
+    {
+        $config = json_decode($rule['rule_value'], true);
+        return (is_array($config) ? $config : array()) + array(
+            'service_field' => 'MA_DICH_VU',
+            'material_field' => 'MA_VAT_TU',
+            'package_field' => $rule['field_name'],
+            'service_display_name' => 'Mã dịch vụ'
+        );
+    }
+
     private static function validateVtytHasDvkt(
         array $rule,
         array $packageMatches,
         array $fileContexts,
         $currentFileIndex
     ) {
+        $config = self::vtytConfig($rule);
+        $serviceField = $config['service_field'];
+        if ($config['package_field'] !== $rule['field_name']) {
+            $packageMatches = self::indexedMatches($fileContexts, $currentFileIndex, null, $config['package_field']);
+        }
         $serviceMatches = self::indexedMatches(
             $fileContexts,
             $currentFileIndex,
             null,
-            'MA_DICH_VU'
+            $serviceField
         );
         $materialMatches = self::indexedMatches(
             $fileContexts,
             $currentFileIndex,
             null,
-            'MA_VAT_TU'
+            $config['material_field']
         );
 
         $servicesByParent = array();
@@ -1193,14 +1247,14 @@ class XmlRulesValidator
 
             $errorPath = isset($servicesByParent[$parent])
                 ? $servicesByParent[$parent]['path']
-                : ($parent === '' ? 'MA_DICH_VU' : $parent . '.MA_DICH_VU');
+                : ($parent === '' ? $serviceField : $parent . '.' . $serviceField);
             $error = self::makeError(
                 $rule,
                 $errorPath,
                 $serviceCode
             );
-            $error['field_name'] = 'MA_DICH_VU';
-            $error['display_name'] = 'Mã dịch vụ';
+            $error['field_name'] = $serviceField;
+            $error['display_name'] = $config['service_display_name'];
             $error['service_code'] = $serviceCode;
             $error['material_code'] = is_scalar($materialValue)
                 ? trim((string) $materialValue) : '';
@@ -1451,16 +1505,16 @@ class XmlRulesValidator
 
         $targetByParent = array();
         foreach ($matches as $match) {
-            $parent = preg_replace('/\.[^.]+$/', '', $match['path']);
+            $parent = self::parentPath($match['path']);
             $targetByParent[$parent] = $match;
         }
 
         $errors = array();
         foreach ($sourceMatches as $sourceMatch) {
             if (self::isNullValue($sourceMatch['value'])) continue;
-            $parent = preg_replace('/\.[^.]+$/', '', $sourceMatch['path']);
+            $parent = self::parentPath($sourceMatch['path']);
             $target = isset($targetByParent[$parent]) ? $targetByParent[$parent] : array(
-                'path' => $parent . '.' . $rule['field_name'],
+                'path' => $parent === '' ? $rule['field_name'] : $parent . '.' . $rule['field_name'],
                 'value' => null
             );
             if (!self::isNullValue($target['value'])) continue;
@@ -1629,18 +1683,20 @@ class XmlRulesValidator
         }
         $year = (int) $yearText;
         $century = intdiv($year, 100);
-        if ($century < 19 || $century > 23) {
+        $minCentury = (int) ($config['min_century'] ?? 19);
+        $maxCentury = (int) ($config['max_century'] ?? 23);
+        if ($century < $minCentury || $century > $maxCentury) {
             return array(self::makeError($rule, $path, $cccd, 'error', 'Năm sinh nằm ngoài thế kỷ CCCD được hỗ trợ.'));
         }
         if (in_array($genderValue, $maleValues, true)) {
-            $genderOffset = 0;
+            $genderOffset = (int) ($config['male_offset'] ?? 0);
         } elseif (in_array($genderValue, $femaleValues, true)) {
-            $genderOffset = 1;
+            $genderOffset = (int) ($config['female_offset'] ?? 1);
         } else {
             return array(self::makeError($rule, $path, $cccd, 'error', 'Giá trị giới tính không hợp lệ để kiểm tra CCCD.'));
         }
 
-        $expectedCode = (string) ((($century - 19) * 2) + $genderOffset);
+        $expectedCode = (string) ((($century - (int) ($config['base_century'] ?? 19)) * (int) ($config['century_step'] ?? 2)) + $genderOffset);
         if ($actualCode !== $expectedCode) {
             return array(self::makeError(
                 $rule,

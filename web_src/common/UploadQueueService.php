@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/FileStorageService.php';
+require_once __DIR__ . '/UploadReceiptService.php';
 
 /**
  * Quản lý bước nhận file upload trước khi watcher xử lý.
@@ -23,7 +24,7 @@ class UploadQueueService
         $this->lockDirectory = dirname($this->queueDirectory) . DIRECTORY_SEPARATOR . 'watcher';
     }
 
-    public function enqueue($temporaryUploadPath, $fileName, $postedKhoa = null, $username = '')
+    public function enqueue($temporaryUploadPath, $fileName, $postedKhoa = null, $username = '', &$receiptId = null)
     {
         if (!is_dir($this->queueDirectory) || !is_writable($this->queueDirectory)) {
             throw new RuntimeException('Thư mục hàng đợi XML không thể ghi dữ liệu.');
@@ -46,6 +47,8 @@ class UploadQueueService
 
         $stagingPath = null;
         $metadataSaved = false;
+        $receipts = new UploadReceiptService($this->queueDirectory);
+        $trackResult = func_num_args() >= 5;
         try {
             $processing = glob($this->queueDirectory . DIRECTORY_SEPARATOR . 'processing'
                 . DIRECTORY_SEPARATOR . 'worker-*', GLOB_ONLYDIR) ?: array();
@@ -78,6 +81,12 @@ class UploadQueueService
             $this->filePeer->upsertUploadQueue($queuedFileName, $resolvedKhoa, $username);
             $metadataSaved = true;
 
+            if ($trackResult) {
+                $receiptId = $receipts->begin($queuedFileName, $resolvedKhoa, $username);
+            } else {
+                $receipts->clearName($queuedFileName);
+            }
+
             if (!rename($stagingPath, $destination)) {
                 throw new RuntimeException('Không thể hoàn tất việc đưa file vào hàng đợi.');
             }
@@ -91,6 +100,7 @@ class UploadQueueService
             if ($metadataSaved && !is_file($destination)) {
                 try {
                     $this->filePeer->removeUploadQueue(basename($destination));
+                    $receipts->clearName(basename($destination));
                 } catch (Throwable $ignored) {
                 }
             }

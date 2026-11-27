@@ -24,51 +24,78 @@ class BackupRestorePeer
         (new LogPeer())->ghiLog($log);
     }
 
+    private function writeBackupChunk($stream, $chunk)
+    {
+        $length = strlen($chunk);
+        $offset = 0;
+        while ($offset < $length) {
+            $written = fwrite($stream, substr($chunk, $offset));
+            if ($written === false || $written === 0) {
+                throw new RuntimeException('Cannot write database backup.');
+            }
+            $offset += $written;
+        }
+    }
+
+    public function backupToStream($stream)
+    {
+        if (!is_resource($stream)) throw new InvalidArgumentException('Invalid backup stream.');
+        $result = $this->connection->query('SHOW FULL TABLES WHERE Table_type = \'BASE TABLE\'');
+        if (!$result) throw new RuntimeException('Cannot read database table list.');
+        try {
+            $this->writeBackupChunk($stream, '-- QL Error database backup' . "\n"
+                . '-- Generated: ' . date('c') . "\n\n"
+                . "SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n\n");
+            while ($tableRow = $result->fetch_row()) {
+                $table = (string) $tableRow[0];
+                $identifier = '`' . str_replace('`', '``', $table) . '`';
+                $createResult = $this->connection->query('SHOW CREATE TABLE ' . $identifier);
+                $createRow = $createResult ? $createResult->fetch_assoc() : null;
+                if ($createResult) $createResult->free();
+                if (!$createRow || empty($createRow['Create Table'])) {
+                    throw new RuntimeException('Cannot read table structure: ' . $table);
+                }
+                $this->writeBackupChunk($stream, '-- Table structure for ' . $identifier . "\n"
+                    . 'DROP TABLE IF EXISTS ' . $identifier . ";\n"
+                    . $createRow['Create Table'] . ";\n\n");
+                $dataResult = $this->connection->query('SELECT * FROM ' . $identifier, MYSQLI_USE_RESULT);
+                if (!$dataResult) throw new RuntimeException('Cannot read table: ' . $table);
+                try {
+                    while ($row = $dataResult->fetch_row()) {
+                        $values = array();
+                        foreach ($row as $value) {
+                            $values[] = $value === null ? 'NULL'
+                                : "'" . $this->connection->real_escape_string((string) $value) . "'";
+                        }
+                        $this->writeBackupChunk($stream, 'INSERT INTO ' . $identifier . ' VALUES ('
+                            . implode(', ', $values) . ");\n");
+                    }
+                } finally {
+                    $dataResult->free();
+                }
+                $this->writeBackupChunk($stream, "\n");
+            }
+            $this->writeBackupChunk($stream, "SET FOREIGN_KEY_CHECKS=1;\n");
+            if (!fflush($stream)) throw new RuntimeException('Cannot flush database backup.');
+        } finally {
+            $result->free();
+        }
+        $this->setLog('Backup');
+    }
+
     public function backup()
     {
-        $result = $this->connection->query('SHOW FULL TABLES WHERE Table_type = \'BASE TABLE\'');
-        if (!$result) {
-            throw new RuntimeException('Không thể đọc danh sách bảng để sao lưu.');
+        $stream = tmpfile();
+        if (!$stream) throw new RuntimeException('Cannot open temporary backup file.');
+        try {
+            $this->backupToStream($stream);
+            rewind($stream);
+            $output = stream_get_contents($stream);
+            if ($output === false) throw new RuntimeException('Cannot read database backup.');
+            return $output;
+        } finally {
+            fclose($stream);
         }
-
-        $output = '-- QL Error database backup' . "\n";
-        $output .= '-- Generated: ' . date('c') . "\n\n";
-        $output .= "SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n\n";
-        while ($tableRow = $result->fetch_row()) {
-            $table = (string) $tableRow[0];
-            $identifier = '`' . str_replace('`', '``', $table) . '`';
-            $createResult = $this->connection->query('SHOW CREATE TABLE ' . $identifier);
-            $createRow = $createResult ? $createResult->fetch_assoc() : null;
-            if (!$createRow || empty($createRow['Create Table'])) {
-                throw new RuntimeException('Không thể đọc cấu trúc bảng ' . $table . '.');
-            }
-
-            $output .= '-- Table structure for ' . $identifier . "\n";
-            $output .= 'DROP TABLE IF EXISTS ' . $identifier . ";\n";
-            $output .= $createRow['Create Table'] . ";\n\n";
-            $createResult->free();
-
-            $dataResult = $this->connection->query('SELECT * FROM ' . $identifier);
-            if (!$dataResult) {
-                throw new RuntimeException('Không thể đọc dữ liệu bảng ' . $table . '.');
-            }
-            while ($row = $dataResult->fetch_row()) {
-                $values = array();
-                foreach ($row as $value) {
-                    $values[] = $value === null
-                        ? 'NULL'
-                        : "'" . $this->connection->real_escape_string((string) $value) . "'";
-                }
-                $output .= 'INSERT INTO ' . $identifier . ' VALUES (' . implode(', ', $values) . ");\n";
-            }
-            $dataResult->free();
-            $output .= "\n";
-        }
-        $result->free();
-        $output .= "SET FOREIGN_KEY_CHECKS=1;\n";
-
-        $this->setLog('Backup');
-        return $output;
     }
 
     public function restore($filename)

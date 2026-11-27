@@ -22,6 +22,7 @@ class hethongAction
             $_SESSION['hethong_csrf'] = bin2hex(random_bytes(32));
         }
         $this->request->setAttribute('hethongCsrf', $_SESSION['hethong_csrf']);
+        $this->request->setAttribute('importLimit', $this->peer->getImportLimit());
         $this->request->setAttribute(
             'script',
             '<script src="' . _DEFAULT_URL_ . 'js/hethong.js?v='
@@ -37,6 +38,19 @@ class hethongAction
             return $this->json(array('data' => $this->peer->getList()));
         } catch (RuntimeException $exception) {
             return $this->json(array('data' => array(), 'error' => $exception->getMessage()));
+        }
+    }
+
+    public function updateImportLimit()
+    {
+        if (!$this->validCsrf()) {
+            return $this->json(array('success' => false, 'message' => 'Phiên làm việc không hợp lệ.'));
+        }
+        try {
+            $limit = $this->peer->updateImportLimit($this->request->getParameter('max_files', false));
+            return $this->json(array('success' => true, 'max_files' => $limit, 'message' => 'Đã lưu giới hạn import.'));
+        } catch (RuntimeException $exception) {
+            return $this->json(array('success' => false, 'message' => $exception->getMessage()));
         }
     }
 

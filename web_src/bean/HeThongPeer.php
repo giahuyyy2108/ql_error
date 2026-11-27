@@ -2,6 +2,9 @@
 
 class HeThongPeer
 {
+    const DEFAULT_IMPORT_LIMIT = 50;
+    const MAX_IMPORT_LIMIT = 500;
+
     /** @var mysqli */
     private $connection;
 
@@ -34,6 +37,54 @@ class HeThongPeer
         }
         $result->free();
         return $items;
+    }
+
+    public function getImportLimit()
+    {
+        try {
+            $result = $this->connection->query("SELECT max_files FROM hethong_import_config WHERE id = 1");
+            if (!$result) {
+                if ($this->connection->errno === 1146) return self::DEFAULT_IMPORT_LIMIT;
+                throw new RuntimeException('Không thể đọc cấu hình import.');
+            }
+        } catch (mysqli_sql_exception $exception) {
+            if ((int) $exception->getCode() === 1146) return self::DEFAULT_IMPORT_LIMIT;
+            throw $exception;
+        }
+        $row = $result->fetch_assoc();
+        $result->free();
+        $limit = $row ? self::validateImportLimit($row['max_files']) : false;
+        return $limit === false ? self::DEFAULT_IMPORT_LIMIT : $limit;
+    }
+
+    public static function validateImportLimit($value)
+    {
+        if (!is_string($value) && !is_int($value)) return false;
+        return filter_var($value, FILTER_VALIDATE_INT, array('options' => array(
+            'min_range' => 1, 'max_range' => self::MAX_IMPORT_LIMIT
+        )));
+    }
+
+    public function updateImportLimit($value)
+    {
+        $limit = self::validateImportLimit($value);
+        if ($limit === false) throw new RuntimeException('Số file phải là số nguyên từ 1 đến ' . self::MAX_IMPORT_LIMIT . '.');
+        if (!$this->connection->query('CREATE TABLE IF NOT EXISTS hethong_import_config (
+            id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+            max_files SMALLINT UNSIGNED NOT NULL
+        ) ENGINE=InnoDB')) {
+            throw new RuntimeException('Không thể khởi tạo cấu hình import.');
+        }
+        $statement = $this->connection->prepare('INSERT INTO hethong_import_config (id, max_files) VALUES (1, ?)
+            ON DUPLICATE KEY UPDATE max_files = VALUES(max_files)');
+        if (!$statement) throw new RuntimeException('Không thể chuẩn bị lưu cấu hình import.');
+        try {
+            $statement->bind_param('i', $limit);
+            if (!$statement->execute()) throw new RuntimeException('Không thể lưu cấu hình import.');
+        } finally {
+            $statement->close();
+        }
+        return $limit;
     }
 
     public function updateStatus($id, $status)

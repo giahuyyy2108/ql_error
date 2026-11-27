@@ -11,6 +11,19 @@
         </div>
 
         <div class="hethong-path-section">
+            <div class="hethong-path-title">Cấu hình import XML</div>
+            <div class="hethong-path-note">Áp dụng cho tài khoản được giới hạn theo khoa tại trang Hồ sơ và File XML. Tài khoản có quyền toàn khoa không bị giới hạn số file mỗi lượt.</div>
+            <div class="hethong-path-card">
+                <div class="hethong-path-field">
+                    <label for="xml-import-limit">Số file tối đa mỗi lượt</label>
+                    <input type="number" id="xml-import-limit" class="form-control" min="1" max="<?=HeThongPeer::MAX_IMPORT_LIMIT?>" step="1" required value="<?=(int) $request->getAttribute('importLimit')?>">
+                </div>
+                <button type="button" id="save-xml-import-limit" class="btn btn-success"><i class="fa fa-save"></i> Lưu cấu hình</button>
+            </div>
+            <div id="xml-import-limit-message" class="hethong-path-message" aria-live="polite"></div>
+        </div>
+
+        <div class="hethong-path-section">
             <div class="hethong-path-title">Đường dẫn đầu vào XML</div>
             <div class="hethong-path-note">
                 Giá trị lưu tại bảng <code>path</code>, dòng <strong>Đầu vào</strong> (ID 1).

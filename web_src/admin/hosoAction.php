@@ -6,8 +6,9 @@ require_once __DIR__ . '/../bean/HeThongPeer.php';
 require_once __DIR__ . '/../common/FileStorageService.php';
 require_once __DIR__ . '/../common/XmlFileDecoder.php';
 require_once __DIR__ . '/../common/UploadQueueService.php';
+require_once __DIR__ . '/../common/XmlImportBatch.php';
 
-/** Trang Hồ sơ riêng, tất cả truy vấn phải thuộc id_khoa của tài khoản đăng nhập. */
+/** Trang Hồ sơ theo phạm vi khoa của tài khoản đăng nhập. */
 class hosoAction
 {
     public static $listRole = 'hoso';
@@ -29,13 +30,18 @@ class hosoAction
             $_SESSION['hoso_csrf'] = bin2hex(random_bytes(32));
         }
         $this->request->setAttribute('hosoCsrf', $_SESSION['hoso_csrf']);
+        $khoa = $this->userKhoa();
+        $this->request->setAttribute('importLimit', $khoa === null ? null : (new HeThongPeer())->getImportLimit());
         $this->request->setAttribute('hosoDate', date('Y-m-d'));
+        $this->request->setAttribute('hosoScopeAll', $khoa === null);
         $this->request->setAttribute('css',
             '<link rel="stylesheet" href="' . _DEFAULT_URL_ . 'css/file.css?v=' . filemtime(dirname(__DIR__, 2) . '/css/file.css') . '">'
+            . '<link rel="stylesheet" href="' . _DEFAULT_URL_ . 'css/file-processing-popup.css?v=' . filemtime(dirname(__DIR__, 2) . '/css/file-processing-popup.css') . '">'
             . '<link rel="stylesheet" href="' . _DEFAULT_URL_ . 'css/hoso.css?v=' . filemtime(dirname(__DIR__, 2) . '/css/hoso.css') . '">'
         );
         $this->request->setAttribute('script',
             '<script src="' . _DEFAULT_URL_ . 'js/hoso-export.js?v=' . filemtime(dirname(__DIR__, 2) . '/js/hoso-export.js') . '"></script>'
+            . '<script src="' . _DEFAULT_URL_ . 'js/file-processing-popup.js?v=' . filemtime(dirname(__DIR__, 2) . '/js/file-processing-popup.js') . '"></script>'
             . '<script src="' . _DEFAULT_URL_ . 'js/hoso.js?v=' . filemtime(dirname(__DIR__, 2) . '/js/hoso.js') . '"></script>'
         );
         $this->request->setModel('www/hoso/index.php');
@@ -44,16 +50,35 @@ class hosoAction
 
     public function getData()
     {
+        $draw = $this->request->getParameter('draw', false);
+        $page = $draw === '' ? null : array(
+            'draw' => is_scalar($draw) ? (int) $draw : 0,
+            'start' => $this->request->getParameter('start', false),
+            'length' => $this->request->getParameter('length', false),
+            'order' => $this->request->getParameter('order', false)
+        );
         try {
             $search = $this->request->getParameter('search', false);
             if (!is_string($search) || strlen($search) > 1000) {
                 throw new RuntimeException('Từ khóa tìm kiếm không hợp lệ hoặc quá dài.');
             }
-            // Khi tìm toàn khoa, không phụ thuộc vào giá trị ô chọn ngày.
-            $date = trim($search) === '' ? $this->selectedDate() : date('Y-m-d');
-            return $this->json(array('data' => $this->filePeer->getListByKhoa($date, $this->userKhoa(), $search)));
+            $period = $this->request->getParameter('period', false);
+            if ($period === '' || $period === null) $period = 'day';
+            if ($period !== 'day' && $period !== 'month') {
+                throw new RuntimeException('Hình thức lọc hồ sơ không hợp lệ.');
+            }
+            // Khi tìm toàn khoa, không phụ thuộc vào giá trị ô chọn ngày/tháng.
+            $date = trim($search) === '' ? $this->selectedDate($period) : date($period === 'month' ? 'Y-m' : 'Y-m-d');
+            if ($page !== null) {
+                $dataVersion = trim($search) !== '' ? $this->filePeer->getFileDataVersion() : null;
+                return $this->json($this->filePeer->getListPage($date, $search, $page, $this->userKhoa(), true, $dataVersion, $period));
+            }
+            return $this->json(array('data' => $this->filePeer->getListByKhoa($date, $this->userKhoa(), $search, $period)));
         } catch (Throwable $e) {
-            return $this->json(array('data' => array(), 'error' => $e->getMessage()));
+            $empty = $page === null ? array('data' => array()) : array(
+                'draw' => $page['draw'], 'recordsTotal' => 0, 'recordsFiltered' => 0, 'data' => array()
+            );
+            return $this->json($empty + array('error' => $e->getMessage()));
         }
     }
 
@@ -74,6 +99,9 @@ class hosoAction
             if ($period !== 'day' && $period !== 'month') {
                 throw new RuntimeException('Hình thức xuất Excel không hợp lệ.');
             }
+            if ($period === 'month') {
+                $date = $this->selectedDate($period);
+            }
             $errors = $this->filePeer->getHosoExportErrorsByKhoa($date, $khoa, $period);
             // Báo cáo tháng cần danh sách hồ sơ để tính số hồ sơ lỗi và chi phí theo từng ngày.
             $data = $this->filePeer->getListByKhoa($date, $khoa, '', $period);
@@ -84,6 +112,19 @@ class hosoAction
     }
 
     /** Nhận từng XML từ giao diện kéo thả; worker chung sẽ import vào DB. */
+    public function beginUploadBatch()
+    {
+        if (!$this->validCsrf()) {
+            return $this->json(array('success' => false, 'message' => 'Phiên làm việc không hợp lệ.'));
+        }
+        try {
+            $limit = $this->userKhoa() === null ? null : (new HeThongPeer())->getImportLimit();
+            return $this->json(XmlImportBatch::begin('hoso', $this->request->getParameter('count', false), $limit));
+        } catch (Throwable $e) {
+            return $this->json(array('success' => false, 'message' => $e->getMessage()));
+        }
+    }
+
     public function upload()
     {
         if (!$this->validCsrf()) {
@@ -122,16 +163,21 @@ class hosoAction
             $xml1 = XmlFileDecoder::extractValuesFromFileType($decoded['content'], 'XML1', array('MA_KHOA'));
             $xmlKhoa = isset($xml1['MA_KHOA']) ? trim((string) $xml1['MA_KHOA']) : '';
             $rootKhoa = $xmlKhoa !== '' ? $this->filePeer->resolveRootKhoaCode($xmlKhoa) : null;
-            if ($rootKhoa === null || (string) $rootKhoa !== $khoa) {
+            if ($rootKhoa === null || ($khoa !== null && strcasecmp($rootKhoa, $khoa) !== 0)) {
                 throw new RuntimeException('Mã khoa trong XML1 không thuộc khoa được gán cho tài khoản.');
             }
+            $maLk = XmlFileDecoder::extractMaLk($decoded['content']);
+            $this->filePeer->assertImportKhoa(trim((string) $_SESSION['sUserName']), $rootKhoa, $this->filePeer->getByMaLk($maLk));
             unset($decoded);
 
+            XmlImportBatch::consume('hoso', $this->request->getParameter('batch_token', false));
+
+            $receiptId = null;
             $queuedName = (new UploadQueueService($this->filePeer, $this->storage()))->enqueue(
-                $file['tmp_name'], $name, $khoa, trim((string) $_SESSION['sUserName'])
+                $file['tmp_name'], $name, $rootKhoa, trim((string) $_SESSION['sUserName']), $receiptId
             );
             return $this->json(array(
-                'success' => true, 'queued' => true, 'name' => $queuedName,
+                'success' => true, 'queued' => true, 'name' => $queuedName, 'receipt' => $receiptId,
                 'message' => 'Đã đưa file XML vào hàng đợi xử lý.'
             ));
         } catch (Throwable $e) {
@@ -146,6 +192,21 @@ class hosoAction
             return $this->json(array('success' => false, 'message' => 'Phiên làm việc không hợp lệ.'));
         }
         try {
+            $receiptParam = $this->request->getParameter('receipts', false);
+            if (is_string($receiptParam) && $receiptParam !== '') {
+                $ids = json_decode($receiptParam, true);
+                if (!is_array($ids) || array_values($ids) !== $ids || count($ids) > HeThongPeer::MAX_IMPORT_LIMIT) {
+                    throw new RuntimeException('Danh sách mã theo dõi không hợp lệ.');
+                }
+                $khoa = $this->userKhoa();
+                $username = trim((string) $_SESSION['sUserName']);
+                $receipts = new UploadReceiptService($this->storage()->storageDirectory());
+                $results = array();
+                foreach (array_unique($ids, SORT_REGULAR) as $id) {
+                    $results[] = $receipts->forUser($id, $username, $khoa);
+                }
+                return $this->json(array('success' => true, 'results' => $results));
+            }
             $names = json_decode((string) $this->request->getParameter('files', false), true);
             if (!is_array($names) || array_values($names) !== $names || count($names) > 100) {
                 throw new RuntimeException('Danh sách file không hợp lệ.');
@@ -262,6 +323,53 @@ class hosoAction
         }
     }
 
+    public function deleteMany()
+    {
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+            return $this->json(array('success' => false, 'message' => 'Phương thức yêu cầu không hợp lệ.'));
+        }
+        if (!$this->validCsrf()) {
+            return $this->json(array('success' => false, 'message' => 'Phiên làm việc không hợp lệ. Vui lòng tải lại trang.'));
+        }
+        $deleted = 0;
+        $failed = array();
+        try {
+            $raw = $this->request->getParameter('items', false);
+            $items = is_string($raw) ? json_decode($raw, true) : null;
+            if (!is_array($items) || !$items || count($items) > 100 || array_values($items) !== $items) {
+                throw new RuntimeException('Danh sách hồ sơ cần xóa không hợp lệ (tối đa 100 hồ sơ mỗi lượt).');
+            }
+            $seen = array();
+            foreach ($items as $item) {
+                if (!is_array($item) || !isset($item['id'], $item['date'])
+                    || !is_int($item['id']) || $item['id'] <= 0 || isset($seen[$item['id']])
+                    || !is_string($item['date']) || !preg_match('/^\d{4}-\d{2}-\d{2}$/D', $item['date'])) {
+                    throw new RuntimeException('Mã hồ sơ hoặc ngày cập nhật không hợp lệ.');
+                }
+                $date = DateTime::createFromFormat('!Y-m-d', $item['date']);
+                if (!$date || $date->format('Y-m-d') !== $item['date']) {
+                    throw new RuntimeException('Ngày cập nhật hồ sơ không hợp lệ.');
+                }
+                $seen[$item['id']] = true;
+            }
+            $khoa = $this->userKhoa();
+            foreach ($items as $item) {
+                try {
+                    if ($this->deleteFile($item['id'], $item['date'], $khoa)) {
+                        $deleted++;
+                    } else {
+                        $failed[] = $item['id'];
+                    }
+                } catch (Throwable $e) {
+                    $failed[] = $item['id'];
+                }
+            }
+            return $this->json(array('success' => true, 'deleted' => $deleted, 'failed' => $failed));
+        } catch (Throwable $e) {
+            return $this->json(array('success' => false, 'deleted' => $deleted, 'message' => $e->getMessage()));
+        }
+    }
+
     /** Mỗi request xóa tối đa 100 hồ sơ để tránh timeout; client tiếp tục đến khi done. */
     public function deleteAll()
     {
@@ -286,7 +394,7 @@ class hosoAction
     private function deleteFile($id, $date, $khoa)
     {
         $file = $this->filePeer->getByIdForKhoa($id, $khoa);
-        if (!$file) throw new RuntimeException('Không tìm thấy hồ sơ thuộc khoa của bạn.');
+        if (!$file) throw new RuntimeException('Không tìm thấy hồ sơ trong phạm vi được phép truy cập.');
         $lock = $this->filePeer->acquireImportLock($file['ma_lk']);
         $move = null;
         try {
@@ -305,7 +413,7 @@ class hosoAction
 
             $storage = $this->storage();
             $source = $storage->resolveStoredFilePath($file['file_path']);
-            $outputPath = $this->filePeer->getKhoaOutputPath($khoa);
+            $outputPath = $this->filePeer->getKhoaOutputPath($file['id_khoa']);
             $move = $storage->moveToDeleted($source, $outputPath);
             $deleted = $this->filePeer->deleteOneForKhoaDate(
                 $id,
@@ -339,7 +447,7 @@ class hosoAction
         $id = (int) $this->request->getParameter('id', false);
         if ($id <= 0) throw new RuntimeException('Mã hồ sơ không hợp lệ.');
         $file = $this->filePeer->getByIdForKhoa($id, $this->userKhoa());
-        if ($file === false) throw new RuntimeException('Không tìm thấy hồ sơ thuộc khoa của bạn.');
+        if ($file === false) throw new RuntimeException('Không tìm thấy hồ sơ trong phạm vi được phép truy cập.');
         return $file;
     }
 
@@ -347,11 +455,7 @@ class hosoAction
     {
         $username = isset($_SESSION['sUserName']) ? trim((string) $_SESSION['sUserName']) : '';
         if ($username === '') throw new RuntimeException('Vui lòng đăng nhập lại.');
-        $khoa = $this->filePeer->getCurrentUserKhoa($username);
-        if ($khoa === null || trim((string) $khoa) === '') {
-            throw new RuntimeException('Tài khoản chưa được gán khoa; không thể truy cập hồ sơ.');
-        }
-        return (string) $khoa;
+        return $this->filePeer->getCurrentUserKhoa($username);
     }
 
     private function storage()
@@ -370,12 +474,17 @@ class hosoAction
         return $this->storage;
     }
 
-    private function selectedDate()
+    private function selectedDate($period = 'day')
     {
-        $value = trim((string) $this->request->getParameter('date', false));
-        $date = DateTime::createFromFormat('!Y-m-d', $value);
-        if (!$date || $date->format('Y-m-d') !== $value) {
-            throw new RuntimeException('Ngày được chọn không hợp lệ.');
+        $raw = $this->request->getParameter('date', false);
+        $value = is_string($raw) ? trim($raw) : '';
+        $format = $period === 'month' ? 'Y-m' : 'Y-m-d';
+        $date = DateTime::createFromFormat('!' . $format, $value);
+        if (!$date || $date->format($format) !== $value) {
+            throw new RuntimeException($period === 'month' ? 'Tháng được chọn không hợp lệ.' : 'Ngày được chọn không hợp lệ.');
+        }
+        if ($period === 'month' && $value > date('Y-m')) {
+            throw new RuntimeException('Chỉ được chọn tháng hiện tại trở về trước.');
         }
         return $value;
     }

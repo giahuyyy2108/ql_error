@@ -16,6 +16,7 @@ class FilePeer
 {
     const MAX_DEADLOCK_RETRIES = 3;
     const REVALIDATION_LEASE_SECONDS = 900;
+    const MAX_REVALIDATION_ATTEMPTS = 3;
     private $dbsql;
 
     /** @var mysqli */
@@ -35,13 +36,46 @@ class FilePeer
     private function clearFileListCache()
     {
         $dir = dirname(__DIR__, 2) . '/storage/runtime';
-        foreach (glob($dir . '/file-list-*.json') ?: array() as $path) @unlink($path);
+        $lock = @fopen($dir . '/file-data-version.lock', 'c');
+        try {
+            if ($lock) flock($lock, LOCK_EX);
+            foreach (glob($dir . '/file-list-*.json') ?: array() as $path) @unlink($path);
+        } finally {
+            if ($lock) {
+                flock($lock, LOCK_UN);
+                fclose($lock);
+            }
+        }
+    }
+
+    public function getFileDataVersion()
+    {
+        $dir = dirname(__DIR__, 2) . '/storage/runtime';
+        if (!is_dir($dir)) @mkdir($dir, 0775, true);
+
+        // The existing cache invalidation also removes this marker, including
+        // when a background worker has not yet been restarted after deployment.
+        $path = $dir . '/file-list-generation.json';
+        $lock = @fopen($dir . '/file-data-version.lock', 'c');
+        if (!$lock) return null;
+        try {
+            if (!flock($lock, LOCK_EX)) return null;
+            $version = @file_get_contents($path);
+            if (is_string($version) && preg_match('/^[a-f0-9]{32}$/D', $version)) {
+                return $version;
+            }
+            $version = bin2hex(random_bytes(16));
+            return @file_put_contents($path, $version, LOCK_EX) === strlen($version) ? $version : null;
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
     }
 
     public function findUserKhoa($username)
     {
         $statement = $this->connection->prepare(
-            'SELECT id_khoa FROM `user` WHERE username = ? LIMIT 1'
+            'SELECT adminType, id_khoa FROM `user` WHERE username = ? LIMIT 1'
         );
         if (!$statement) throw new RuntimeException('Không thể xác định khoa của người dùng.');
         $statement->bind_param('s', $username);
@@ -50,6 +84,7 @@ class FilePeer
         $statement->close();
         return array(
             'found' => (bool) $row,
+            'adminType' => $row ? (int) $row['adminType'] : 0,
             'id_khoa' => ($row && $row['id_khoa'] !== null) ? (string) $row['id_khoa'] : null
         );
     }
@@ -57,7 +92,13 @@ class FilePeer
     public function getCurrentUserKhoa($username)
     {
         $user = $this->findUserKhoa($username);
-        return $user['found'] ? $user['id_khoa'] : null;
+        if (!$user['found']) {
+            throw new RuntimeException('Không tìm thấy tài khoản. Vui lòng đăng nhập lại.');
+        }
+        if ($user['adminType'] === 1 || trim((string) $user['id_khoa']) === '') return null;
+        $root = $this->resolveRootKhoaCode($user['id_khoa']);
+        if ($root === null) throw new RuntimeException('Khoa được gán cho tài khoản không hợp lệ.');
+        return $root;
     }
 
     public function getKhoaOptions()
@@ -258,7 +299,7 @@ class FilePeer
     /** Tiến độ upload trang Hồ sơ: giới hạn hàng đợi theo đúng khoa người dùng. */
     public function countQueuedUploadFilesForKhoa(array $fileNames, $idKhoa)
     {
-        if (trim((string) $idKhoa) === '' || count($fileNames) > 100) {
+        if (count($fileNames) > 100) {
             throw new RuntimeException('Thông tin hàng đợi không hợp lệ.');
         }
         $names = array();
@@ -274,10 +315,11 @@ class FilePeer
         }));
         if (!$names) return 0;
 
-        $params = array_merge(array((string) $idKhoa), $names);
+        $params = $idKhoa === null ? $names : array_merge(array($idKhoa), $names);
         $placeholders = implode(',', array_fill(0, count($names), '?'));
         $stmt = $this->connection->prepare(
-            'SELECT COUNT(*) AS total FROM xml_upload_queue WHERE id_khoa = ? AND file_name IN (' . $placeholders . ')'
+            'SELECT COUNT(*) AS total FROM xml_upload_queue WHERE '
+            . ($idKhoa === null ? '' : 'id_khoa = ? AND ') . 'file_name IN (' . $placeholders . ')'
         );
         if (!$stmt) throw new RuntimeException('Không thể đọc tiến độ tải file.');
         $stmt->bind_param(str_repeat('s', count($params)), ...$params);
@@ -289,29 +331,13 @@ class FilePeer
         return (int) $row['total'];
     }
 
-    public function countActiveQueuedUploadFiles($date = null)
+    public function countActiveQueuedUploadFiles($date = null, $period = 'day')
     {
         $activeNames = $this->activeQueuedXmlNames();
         if (!$activeNames) return 0;
 
-        $isAdmin = isset($_SESSION['AdminType']) && (int) $_SESSION['AdminType'] === 1;
-        $userKhoa = null;
-        $filterByKhoa = false;
-        if (!$isAdmin) {
-            $username = isset($_SESSION['sUserName']) ? (string) $_SESSION['sUserName'] : '';
-            $userStatement = $this->connection->prepare(
-                'SELECT id_khoa FROM `user` WHERE username = ? LIMIT 1'
-            );
-            if (!$userStatement) throw new RuntimeException('Không thể xác định khoa của người dùng.');
-            $userStatement->bind_param('s', $username);
-            $userStatement->execute();
-            $userRow = $userStatement->get_result()->fetch_assoc();
-            if ($userRow && $userRow['id_khoa'] !== null) {
-                $userKhoa = (string) $userRow['id_khoa'];
-                $filterByKhoa = true;
-            }
-            $userStatement->close();
-        }
+        $userKhoa = $this->listKhoaScope();
+        $filterByKhoa = $userKhoa !== null;
 
         $sql = 'SELECT file_name FROM `xml_upload_queue`';
         $conditions = array();
@@ -319,8 +345,7 @@ class FilePeer
         $dateTo = null;
         if ($date !== null) {
             $conditions[] = 'created_at >= ? AND created_at < ?';
-            $dateFrom = $date . ' 00:00:00';
-            $dateTo = date('Y-m-d 00:00:00', strtotime($date . ' +1 day'));
+            list($dateFrom, $dateTo) = self::khoaPeriodBounds($date, $period);
         }
         if ($filterByKhoa) $conditions[] = 'id_khoa = ?';
         if ($conditions) $sql .= ' WHERE ' . implode(' AND ', $conditions);
@@ -371,8 +396,12 @@ class FilePeer
         return $names;
     }
 
-    public function __construct()
+    public function __construct(mysqli $connection = null)
     {
+        if ($connection !== null) {
+            $this->connection = $connection;
+            return;
+        }
         global $connect;
 
         $this->dbsql = new db_mysql();
@@ -390,179 +419,406 @@ class FilePeer
     // Danh sách file và dữ liệu báo cáo
     // ---------------------------------------------------------------------
 
-    public function getList($date, $search = '')
+    /** Only transfer the large validation JSON for records without a usable summary. */
+    private function usableListSummary($includePatient = false)
     {
-        $search = trim((string) $search);
-        $isAdmin = isset($_SESSION['AdminType']) && (int) $_SESSION['AdminType'] === 1;
-        $userKhoa = null;
-        $filterByKhoa = false;
-        if (!$isAdmin) {
-            $userStatement = $this->connection->prepare(
-                'SELECT id_khoa FROM `user` WHERE username = ? LIMIT 1'
-            );
-            $username = isset($_SESSION['sUserName']) ? $_SESSION['sUserName'] : '';
-            $userStatement->bind_param('s', $username);
-            $userStatement->execute();
-            $userRow = $userStatement->get_result()->fetch_assoc();
-            if ($userRow && $userRow['id_khoa'] !== null) {
-                $userKhoa = (string) $userRow['id_khoa'];
-                $filterByKhoa = trim($userKhoa) !== '';
+        $usable = "f.correction_status IS NOT NULL AND CASE WHEN JSON_VALID(f.report_summary)
+            THEN JSON_CONTAINS_PATH(f.report_summary, 'all', '$.ma_the_bhyt', '$.ngay_vao',
+                '$.ngay_ra', '$.error_fields', '$.total_amount') ELSE 0 END";
+        if ($includePatient) {
+            // Older summaries omit these fields. Use the original XML fallback if any
+            // patient value is absent, blank or not a string/number.
+            $patientChecks = array();
+            foreach (array('ngaySinh', 'gioiTinh', 'maSoBHXH', 'diaChi') as $field) {
+                $value = "JSON_EXTRACT(f.thongtin_bn, '$." . $field . "')";
+                $patientChecks[] = "JSON_TYPE($value) IN ('STRING', 'INTEGER', 'DOUBLE')
+                    AND JSON_UNQUOTE($value) REGEXP '[^[:space:][:cntrl:]]'";
             }
-            $userStatement->close();
+            $usable .= ' AND CASE WHEN JSON_VALID(f.thongtin_bn) THEN ('
+                . implode(' AND ', $patientChecks) . ') ELSE 0 END';
         }
+        return 'COALESCE((' . $usable . '), 0)';
+    }
 
-        $cachePath = $search === '' ? $this->fileListCachePath($date, $filterByKhoa ? $userKhoa : 'admin') : null;
-        if ($cachePath !== null && is_file($cachePath) && (time() - (int) @filemtime($cachePath)) < 60) {
-            $cached = json_decode((string) @file_get_contents($cachePath), true);
-            if (is_array($cached)) return $cached;
+    private function listRowSummary(array $row)
+    {
+        if (empty($row['use_summary'])) {
+            return $this->fileSummaryFromValidation($row['validation_result'], $row['thongtin_bn']);
         }
+        $summary = json_decode($row['report_summary'], true);
+        // Keep the current stored patient data authoritative, including backfilled data.
+        $patient = $this->fileSummaryFromValidation(null, $row['thongtin_bn']);
+        foreach (array('ma_the_bhyt', 'ngay_vao', 'ngay_ra', 'error_fields', 'total_amount') as $key) {
+            if ($key !== 'ma_the_bhyt' || $patient[$key] === '') {
+                $patient[$key] = $summary[$key];
+            }
+        }
+        $patient['error_count'] = (int) $row['error_count'];
+        $patient['warning_count'] = (int) $row['warning_count'];
+        return $patient;
+    }
 
-        $sql = 'SELECT id, ten, ma_lk, ma_bn, ho_ten, thongtin_bn, kichthuoc, processing_status, da_day_cong,
-                       validation_result, update_at, create_at
-                FROM `file` WHERE ';
-        if ($search !== '') {
-            // Có từ khóa: tìm trong mọi ngày; điều kiện khoa vẫn được áp dụng bên dưới.
-            $sql .= "(ma_bn LIKE ? ESCAPE '!'
-                     OR ma_lk LIKE ? ESCAPE '!'
-                     OR ho_ten LIKE ? ESCAPE '!'
-                     OR ten LIKE ? ESCAPE '!'
-                     OR thongtin_bn COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!'
-                     OR validation_result COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!')";
-        } else {
-            $sql .= 'update_at >= ? AND update_at < ?';
+    /** Stream prepared SELECT results so legacy large JSON rows do not accumulate in memory. */
+    private function streamStatementRows(mysqli_stmt $statement)
+    {
+        $metadata = $statement->result_metadata();
+        if (!$metadata) throw new RuntimeException('Không thể đọc cấu trúc dữ liệu.');
+        $values = array();
+        $bindings = array();
+        foreach ($metadata->fetch_fields() as $field) {
+            $values[$field->name] = null;
+            $bindings[] = &$values[$field->name];
         }
-        if ($filterByKhoa) $sql .= ' AND id_khoa = ?';
-        $sql .= ' ORDER BY da_day_cong ASC, update_at DESC, id DESC';
-        $statement = $this->connection->prepare($sql);
-        if (!$statement) {
-            throw new RuntimeException('Không thể chuẩn bị danh sách file.');
+        $metadata->free();
+        if (!$statement->bind_result(...$bindings)) throw new RuntimeException('Không thể liên kết dữ liệu.');
+        while ($statement->fetch()) {
+            $row = array();
+            foreach ($values as $key => $value) $row[$key] = $value;
+            yield $row;
+        }
+        if ($statement->errno) throw new RuntimeException('Không thể đọc dữ liệu: ' . $statement->error);
+    }
+
+
+    private function listKhoaScope()
+    {
+        return $this->getCurrentUserKhoa($_SESSION['sUserName'] ?? '');
+    }
+
+    private function listFilter($date, $khoa, $search, $period = 'day')
+    {
+        $conditions = array();
+        $params = array();
+        if ($khoa !== null) {
+            $conditions[] = 'f.id_khoa = ?';
+            $params[] = $khoa;
         }
         if ($search !== '') {
             $term = '%' . str_replace(array('!', '%', '_'), array('!!', '!%', '!_'), $search) . '%';
-            if ($filterByKhoa) {
-                $statement->bind_param('sssssss', $term, $term, $term, $term, $term, $term, $userKhoa);
-            } else {
-                $statement->bind_param('ssssss', $term, $term, $term, $term, $term, $term);
-            }
-        } else {
-            $dateFrom = $date . ' 00:00:00';
-            $dateTo = date('Y-m-d 00:00:00', strtotime($date . ' +1 day'));
-            if ($filterByKhoa) {
-                $statement->bind_param('sss', $dateFrom, $dateTo, $userKhoa);
-            } else {
-                $statement->bind_param('ss', $dateFrom, $dateTo);
-            }
+            $conditions[] = "(f.ma_bn LIKE ? ESCAPE '!' OR f.ma_lk LIKE ? ESCAPE '!'
+                OR f.ho_ten LIKE ? ESCAPE '!' OR f.ten LIKE ? ESCAPE '!'
+                OR f.thongtin_bn COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!'
+                OR f.validation_result COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!')";
+            $params = array_merge($params, array_fill(0, 6, $term));
+        } elseif ($date !== null) {
+            list($from, $to) = self::khoaPeriodBounds($date, $period);
+            $conditions[] = 'f.update_at >= ? AND f.update_at < ?';
+            $params[] = $from;
+            $params[] = $to;
         }
-        $statement->execute();
-        $result = $statement->get_result();
-        if (!$result) {
+        return array($conditions ? implode(' AND ', $conditions) : '1=1', $params);
+    }
+
+    private function listStatement($sql, array $params)
+    {
+        $statement = $this->connection->prepare($sql);
+        if (!$statement) throw new RuntimeException('Cannot prepare file list query.');
+        try {
+            if ($params) $statement->bind_param(str_repeat('s', count($params)), ...$params);
+            if (!$statement->execute()) throw new RuntimeException('Cannot execute file list query.');
+            return $statement;
+        } catch (Throwable $e) {
             $statement->close();
-            throw new RuntimeException('Không thể tải danh sách file.');
+            throw $e;
         }
+    }
 
+    private function listRows(array $filter, $hoso, $order = '', $length = null, $start = 0)
+    {
+        list($where, $params) = $filter;
+        $usable = $this->usableListSummary($hoso);
+        $sort = 'f.da_day_cong ASC, ' . $order . 'f.update_at DESC, f.id DESC';
+        $from = '`file` f';
+        if ($length !== null) {
+            // Locate the page using only IDs before loading patient and validation JSON.
+            $from = '(SELECT f.id FROM `file` f WHERE ' . $where . ' ORDER BY ' . $sort
+                . ' LIMIT ' . (int) $length . ' OFFSET ' . (int) $start . ') page'
+                . ' JOIN `file` f ON f.id = page.id';
+            $where = '1=1';
+        }
+        $sql = 'SELECT f.id, f.ten, f.ma_lk AS ma_lk, f.ma_bn AS ma_bn, f.ho_ten, f.thongtin_bn,
+                    f.kichthuoc, f.processing_status, f.da_day_cong, f.report_summary,
+                    f.error_count, f.warning_count, ' . $usable . ' AS use_summary,
+                    raw.validation_result, f.update_at
+                FROM ' . $from . ' LEFT JOIN `file` raw ON raw.id = f.id AND NOT ' . $usable . '
+                WHERE ' . $where . ' ORDER BY ' . $sort;
+        $statement = $this->listStatement($sql, $params);
         $files = array();
-        while ($row = $result->fetch_assoc()) {
-            $timestamp = strtotime($row['update_at']);
-            $summary = $this->fileSummaryFromValidation($row['validation_result'], $row['thongtin_bn']);
-            $files[] = array(
-                'id' => (int) $row['id'],
-                'name' => $row['ten'],
-                'ma_lk' => $row['ma_lk'],
-                'ma_bn' => $row['ma_bn'] !== null ? $row['ma_bn'] : '',
-                'ho_ten' => $row['ho_ten'] !== null ? $row['ho_ten'] : '',
-                'ma_the_bhyt' => $summary['ma_the_bhyt'],
-                'ngay_vao' => $summary['ngay_vao'],
-                'ngay_ra' => $summary['ngay_ra'],
-                'error_count' => $summary['error_count'],
-                'warning_count' => $summary['warning_count'],
-                'error_fields' => $summary['error_fields'],
-                'total_amount' => $summary['total_amount'],
-                'size' => (int) $row['kichthuoc'],
-                'status' => $row['processing_status'],
-                'da_day_cong' => (bool) $row['da_day_cong'],
-                'modified' => $timestamp ? date('d/m/Y H:i:s', $timestamp) : '',
-                'timestamp' => $timestamp ?: 0
-            );
-        }
-        $result->free();
-        $statement->close();
-
-        if ($cachePath !== null) {
-            @file_put_contents($cachePath, json_encode($files, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+        try {
+            foreach ($this->streamStatementRows($statement) as $row) {
+                $summary = $this->listRowSummary($row);
+                $timestamp = strtotime($row['update_at']);
+                $file = array(
+                    'id' => (int) $row['id'], 'name' => $row['ten'],
+                    'ma_lk' => $row['ma_lk'], 'ma_bn' => $row['ma_bn'] ?? '',
+                    'ho_ten' => $row['ho_ten'] ?? '', 'ma_the_bhyt' => $summary['ma_the_bhyt']
+                );
+                if ($hoso) {
+                    foreach (array('ngay_sinh', 'gioi_tinh', 'ma_so_bhxh', 'dia_chi') as $key) {
+                        $file[$key] = $summary[$key];
+                    }
+                }
+                foreach (array('ngay_vao', 'ngay_ra', 'error_count', 'warning_count', 'error_fields', 'total_amount') as $key) {
+                    $file[$key] = $summary[$key];
+                }
+                if (!$hoso) $file['size'] = (int) $row['kichthuoc'];
+                $file['status'] = $row['processing_status'];
+                $file['da_day_cong'] = (bool) $row['da_day_cong'];
+                $file['modified'] = $timestamp ? date('d/m/Y H:i:s', $timestamp) : '';
+                if ($hoso) $file['update_date'] = substr((string) $row['update_at'], 0, 10);
+                else $file['timestamp'] = $timestamp ?: 0;
+                $files[] = $file;
+            }
+        } finally {
+            $statement->close();
         }
         return $files;
     }
 
-    /**
-     * Trang HoSo: luôn lọc chính xác theo khoa của người đang đăng nhập,
-     * kể cả khi người dùng là quản trị viên. Không sử dụng cache của trang File.
-     */
+    public function getList($date, $search = '', $dataVersion = null, $period = 'day')
+    {
+        $search = trim((string) $search);
+        $khoa = $this->listKhoaScope();
+        $cachePath = $search === '' && $dataVersion !== null
+            ? $this->fileListCachePath($date, $khoa ?? 'admin') : null;
+        if ($cachePath !== null && is_file($cachePath) && (time() - (int) @filemtime($cachePath)) < 60) {
+            $cached = json_decode((string) @file_get_contents($cachePath), true);
+            if (is_array($cached) && ($cached['version'] ?? null) === $dataVersion
+                && isset($cached['rows']) && is_array($cached['rows'])) return $cached['rows'];
+        }
+        $files = $this->listRows($this->listFilter($date, $khoa, $search, $period), false);
+        if ($cachePath !== null) {
+            @file_put_contents($cachePath, json_encode(array('version' => $dataVersion, 'rows' => $files),
+                JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+        }
+        return $files;
+    }
+
     public function getListByKhoa($date, $idKhoa, $search = '', $period = 'day')
     {
-        if (trim((string) $idKhoa) === '') {
-            throw new RuntimeException('Tài khoản chưa được gán khoa.');
+        return $this->listRows($this->listFilter($date, $idKhoa, trim((string) $search), $period), true);
+    }
+
+    private function listAggregate(array $filter, $statistics = false)
+    {
+        list($where, $params) = $filter;
+        $sql = 'SELECT COUNT(*) AS total, COALESCE(SUM(COALESCE(f.da_day_cong, 0) = 0), 0) AS deletable';
+        if ($statistics) {
+            $usable = $this->usableListSummary();
+            $sql .= ", COALESCE(SUM(f.processing_status = 'failed'), 0) AS failed,
+                COALESCE(SUM(f.processing_status IN ('pending_revalidation', 'revalidating', 'processing')), 0) AS processing,
+                COALESCE(SUM(CASE WHEN $usable THEN f.warning_count ELSE 0 END), 0) AS warnings,
+                COALESCE(SUM(NOT $usable), 0) AS legacy_count";
         }
+        $statement = $this->listStatement($sql . ' FROM `file` f WHERE ' . $where, $params);
+        try {
+            $aggregate = array_map('intval', $statement->get_result()->fetch_assoc());
+        } finally {
+            $statement->close();
+        }
+        if ($statistics && $aggregate['legacy_count'] > 0) {
+            // Only older/incomplete summaries require reading raw validation JSON.
+            $statement = $this->listStatement('SELECT raw.validation_result, raw.thongtin_bn FROM '
+                . '(SELECT f.id FROM `file` f WHERE ' . $where . ' AND NOT ' . $usable
+                . ' LIMIT 18446744073709551615) legacy JOIN `file` raw ON raw.id = legacy.id', $params);
+            try {
+                foreach ($this->streamStatementRows($statement) as $row) {
+                    $summary = $this->fileSummaryFromValidation($row['validation_result'], $row['thongtin_bn']);
+                    $aggregate['warnings'] += $summary['warning_count'];
+                }
+            } finally {
+                $statement->close();
+            }
+        }
+        if ($statistics) {
+            unset($aggregate['legacy_count']);
+            $aggregate['success'] = $aggregate['total'] - $aggregate['failed'] - $aggregate['processing'];
+        }
+        return $aggregate;
+    }
+
+    private function periodListStatistics($date, $khoa, $dataVersion, $period = 'day')
+    {
+        $filter = $this->listFilter($date, $khoa, '', $period);
+        if ($dataVersion === null) return $this->listAggregate($filter, true);
+        $path = $this->fileListCachePath($date, 'statistics|' . ($khoa === null ? 'all' : 'khoa|' . $khoa));
+        $lock = @fopen($path . '.lock', 'c');
+        if (!$lock) return $this->listAggregate($filter, true);
+        try {
+            if (!flock($lock, LOCK_EX)) return $this->listAggregate($filter, true);
+            if (is_file($path) && time() - (int) @filemtime($path) < 60) {
+                $cached = json_decode((string) @file_get_contents($path), true);
+                if (is_array($cached) && ($cached['version'] ?? null) === $dataVersion
+                    && is_array($cached['statistics'] ?? null)) return $cached['statistics'];
+            }
+            $statistics = $this->listAggregate($filter, true);
+            @file_put_contents($path, json_encode(array('version' => $dataVersion, 'statistics' => $statistics)), LOCK_EX);
+            return $statistics;
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    private function listPageOrder(array $requested, $hoso)
+    {
+        $columns = $hoso
+            ? array(2 => 'ma_bn', 3 => 'ma_the_bhyt', 4 => 'ngay_sinh', 5 => 'gioi_tinh',
+                6 => 'ngay_vao', 7 => 'ngay_ra', 8 => 'error_count', 9 => 'error_fields', 10 => 'total_amount')
+            : array(2 => 'ma_bn', 3 => 'ma_the_bhyt', 4 => 'ngay_vao', 5 => 'ngay_ra',
+                6 => 'error_count', 7 => 'error_fields', 8 => 'total_amount');
+        $order = array();
+        foreach (array_slice($requested, 0, count($columns)) as $item) {
+            if (!is_array($item) || !isset($item['column'], $item['dir'])
+                || !is_scalar($item['column']) || !ctype_digit((string) $item['column'])) continue;
+            $column = (int) $item['column'];
+            if (!isset($columns[$column]) || !in_array($item['dir'], array('asc', 'desc'), true)) continue;
+            $order[$columns[$column]] = $item['dir'];
+        }
+        return $order;
+    }
+
+    private function listSqlOrder(array $order)
+    {
+        $patient = array('ma_the_bhyt' => 'maThe', 'dia_chi' => 'diaChi', 'ngay_sinh' => 'ngaySinh', 'gioi_tinh' => 'gioiTinh');
+        $parts = array();
+        foreach ($order as $key => $direction) {
+            if ($key === 'ma_bn') $expr = "COALESCE(f.ma_bn, '')";
+            elseif ($key === 'error_count') $expr = 'f.error_count';
+            elseif (isset($patient[$key])) {
+                $expr = "CASE WHEN JSON_VALID(f.thongtin_bn) THEN NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(f.thongtin_bn, '$." . $patient[$key] . "'))), '') END";
+                $expr = $key === 'ma_the_bhyt'
+                    ? "COALESCE($expr, JSON_UNQUOTE(JSON_EXTRACT(f.report_summary, '$.ma_the_bhyt')), '')"
+                    : "COALESCE($expr, '')";
+            } else {
+                $expr = "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(f.report_summary, '$." . $key . "')), '')";
+                if ($key === 'total_amount') $expr = "CAST($expr AS DECIMAL(24,4))";
+            }
+            $parts[] = $expr . ' ' . strtoupper($direction);
+        }
+        return $parts ? implode(', ', $parts) . ', ' : '';
+    }
+
+    // Reuse a bounded set of matching IDs for counts, legacy sorting and the page.
+    // Keep the original SQL LIKE semantics, including searches inside raw JSON.
+    private function boundedListSearch(array $filter, $khoa, $dataVersion = null)
+    {
+        $matched = null;
+        if ($dataVersion !== null) {
+            $key = hash('sha256', serialize($filter));
+            // Fixed slots bound disk use, even with many distinct search terms.
+            $path = dirname(__DIR__, 2) . '/storage/runtime/file-list-search-' . substr($key, 0, 2) . '.json';
+            $lock = @fopen($path . '.lock', 'c');
+            if ($lock) {
+                try {
+                    if (flock($lock, LOCK_EX)) {
+                        $cached = json_decode((string) @file_get_contents($path), true);
+                        if (is_array($cached) && ($cached['key'] ?? null) === $key
+                            && ($cached['version'] ?? null) === $dataVersion
+                            && ($cached['expires'] ?? 0) >= time()
+                            && is_array($cached['matched']['ids'] ?? null)
+                            && count($cached['matched']['ids']) <= 5000
+                            && isset($cached['matched']['deletable'])) {
+                            $matched = $cached['matched'];
+                        } else {
+                            $matched = $this->queryBoundedListSearch($filter);
+                            if ($matched !== null && $this->getFileDataVersion() === $dataVersion) {
+                                @file_put_contents($path, json_encode(array('key' => $key,
+                                    'version' => $dataVersion, 'expires' => time() + 30,
+                                    'matched' => $matched)), LOCK_EX);
+                            }
+                        }
+                        return $this->boundedListSearchFilter($matched, $khoa);
+                    }
+                } finally {
+                    fclose($lock);
+                }
+            }
+        }
+        return $this->boundedListSearchFilter($this->queryBoundedListSearch($filter), $khoa);
+    }
+
+    private function queryBoundedListSearch(array $filter)
+    {
+        list($where, $params) = $filter;
+        $statement = $this->listStatement('SELECT f.id, COALESCE(f.da_day_cong, 0) AS locked'
+            . ' FROM `file` f WHERE ' . $where . ' LIMIT 5001', $params);
+        try {
+            $result = $statement->get_result();
+            if ($result->num_rows > 5000) return null;
+            $ids = array();
+            $deletable = 0;
+            while ($row = $result->fetch_assoc()) {
+                $ids[] = (int) $row['id'];
+                if ((int) $row['locked'] === 0) $deletable++;
+            }
+        } finally {
+            $statement->close();
+        }
+        return array('ids' => $ids, 'deletable' => $deletable);
+    }
+
+    private function boundedListSearchFilter($matched, $khoa)
+    {
+        if ($matched === null) return null;
+        $ids = array_map('intval', $matched['ids']);
+        list($scope, $scopeParams) = $this->listFilter(null, $khoa, '');
+        $idCondition = $ids ? 'f.id IN (' . implode(',', $ids) . ')' : '1=0';
+        return array('filter' => array($scope . ' AND ' . $idCondition, $scopeParams),
+            'aggregate' => array('total' => count($ids), 'deletable' => (int) $matched['deletable']));
+    }
+
+    public function getListPage($date, $search, array $page, $idKhoa = null, $hoso = false, $dataVersion = null, $period = 'day')
+    {
+        $khoa = $hoso ? $idKhoa : $this->listKhoaScope();
         $search = trim((string) $search);
-        if ($search === '') {
-            list($from, $to) = self::khoaPeriodBounds($date, $period);
-        }
-        $sql = 'SELECT id, ten, ma_lk, ma_bn, ho_ten, thongtin_bn, kichthuoc,
-                       processing_status, da_day_cong, validation_result, update_at
-                FROM `file` WHERE id_khoa = ?';
-        if ($search !== '') {
-            // Có từ khóa: tìm trên TOÀN BỘ hồ sơ của khoa, không giới hạn ngày.
-            // Các dữ liệu BHYT, trường lỗi và số tiền nằm trong hai cột JSON.
-            $sql .= " AND (ma_bn LIKE ? ESCAPE '!'
-                       OR ma_lk LIKE ? ESCAPE '!'
-                       OR ho_ten LIKE ? ESCAPE '!'
-                       OR ten LIKE ? ESCAPE '!'
-                       OR thongtin_bn COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!'
-                       OR validation_result COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!')";
+        $start = max(0, is_scalar($page['start'] ?? null) ? (int) $page['start'] : 0);
+        $length = max(1, min(500, is_scalar($page['length'] ?? null) ? (int) $page['length'] : 100));
+        $filter = $this->listFilter($date, $khoa, $search, $period);
+        $matched = $search !== '' ? $this->boundedListSearch($filter, $khoa, $dataVersion) : null;
+        if ($matched !== null) {
+            $filter = $matched['filter'];
+            $aggregate = $hoso ? $this->listAggregate($filter, true) : $matched['aggregate'];
         } else {
-            $sql .= ' AND update_at >= ? AND update_at < ?';
+            $aggregate = !$hoso && $search === '' ? $this->periodListStatistics($date, $khoa, $dataVersion, $period)
+                : $this->listAggregate($filter, $hoso);
         }
-        $sql .= ' ORDER BY da_day_cong ASC, update_at DESC, id DESC';
-        $statement = $this->connection->prepare($sql);
-        if (!$statement) throw new RuntimeException('Không thể tải danh sách hồ sơ.');
-        if ($search !== '') {
-            // ESCAPE '!' khiến % và _ trong từ khóa được xem là ký tự thường.
-            $term = '%' . str_replace(array('!', '%', '_'), array('!!', '!%', '!_'), $search) . '%';
-            $statement->bind_param('sssssss', $idKhoa, $term, $term, $term, $term, $term, $term);
+        $total = $search === '' ? $aggregate['total']
+            : $this->listAggregate($this->listFilter(null, $khoa, ''))['total'];
+        $statistics = $hoso ? $aggregate : ($search === '' ? $aggregate
+            : $this->periodListStatistics($date, $khoa, $dataVersion, $period));
+        $order = $this->listPageOrder(is_array($page['order'] ?? null) ? $page['order'] : array(), $hoso);
+        $legacySort = false;
+        if (array_diff(array_keys($order), array('ma_bn'))) {
+            list($where, $params) = $filter;
+            $statement = $this->listStatement('SELECT 1 FROM `file` f WHERE ' . $where
+                . ' AND NOT ' . $this->usableListSummary($hoso) . ' LIMIT 1', $params);
+            try {
+                $legacySort = (bool) $statement->get_result()->fetch_row();
+            } finally {
+                $statement->close();
+            }
+        }
+        if ($legacySort) {
+            // Older rows may have values only in XML; keep sorting correct across pages.
+            $rows = $this->listRows($filter, $hoso);
+            usort($rows, function ($a, $b) use ($order) {
+                $locked = $a['da_day_cong'] <=> $b['da_day_cong'];
+                if ($locked) return $locked;
+                foreach ($order as $key => $direction) {
+                    $comparison = in_array($key, array('error_count', 'total_amount'), true)
+                        ? ((float) $a[$key] <=> (float) $b[$key])
+                        : strnatcasecmp((string) $a[$key], (string) $b[$key]);
+                    if ($comparison) return $direction === 'desc' ? -$comparison : $comparison;
+                }
+                return 0; // PHP 8 stable sort preserves default update_at/id order.
+            });
+            $rows = array_slice($rows, $start, $length);
         } else {
-            $statement->bind_param('sss', $idKhoa, $from, $to);
+            $rows = $this->listRows($filter, $hoso, $this->listSqlOrder($order), $length, $start);
         }
-        $statement->execute();
-        $result = $statement->get_result();
-        $files = array();
-        while ($result && ($row = $result->fetch_assoc())) {
-            $summary = $this->fileSummaryFromValidation($row['validation_result'], $row['thongtin_bn']);
-            $timestamp = strtotime($row['update_at']);
-            $files[] = array(
-                'id' => (int) $row['id'],
-                'name' => $row['ten'],
-                'ma_lk' => $row['ma_lk'],
-                'ma_bn' => $row['ma_bn'] !== null ? $row['ma_bn'] : '',
-                'ho_ten' => $row['ho_ten'] !== null ? $row['ho_ten'] : '',
-                'ma_the_bhyt' => $summary['ma_the_bhyt'],
-                'ngay_sinh' => $summary['ngay_sinh'],
-                'gioi_tinh' => $summary['gioi_tinh'],
-                'ma_so_bhxh' => $summary['ma_so_bhxh'],
-                'dia_chi' => $summary['dia_chi'],
-                'ngay_vao' => $summary['ngay_vao'],
-                'ngay_ra' => $summary['ngay_ra'],
-                'error_count' => $summary['error_count'],
-                'warning_count' => $summary['warning_count'],
-                'error_fields' => $summary['error_fields'],
-                'total_amount' => $summary['total_amount'],
-                'status' => $row['processing_status'],
-                'da_day_cong' => (bool) $row['da_day_cong'],
-                'modified' => $timestamp ? date('d/m/Y H:i:s', $timestamp) : '',
-                'update_date' => substr((string) $row['update_at'], 0, 10)
-            );
-        }
-        if ($result) $result->free();
-        $statement->close();
-        return $files;
+        return array('draw' => max(0, (int) ($page['draw'] ?? 0)), 'recordsTotal' => $total,
+            'recordsFiltered' => $aggregate['total'], 'data' => $rows, 'statistics' => $statistics);
     }
 
     /** Khoảng [bắt đầu, kết thúc) theo update_at; không đổi cách lọc/xóa theo ngày hiện có. */
@@ -586,33 +842,26 @@ class FilePeer
     /** Lỗi validation theo ngày/tháng cập nhật, giới hạn trong khoa đăng nhập. */
     public function getHosoExportErrorsByKhoa($date, $idKhoa, $period)
     {
-        if (trim((string) $idKhoa) === '') {
-            throw new RuntimeException('Tài khoản chưa được gán khoa.');
-        }
         list($from, $to) = self::khoaPeriodBounds($date, $period);
         $statement = $this->connection->prepare(
-            'SELECT id, ma_lk, ma_bn, validation_result, update_at FROM `file`
-             WHERE id_khoa = ? AND update_at >= ? AND update_at < ?
+            'SELECT id, ma_lk AS ma_lk, ma_bn AS ma_bn, validation_result, update_at FROM `file`
+             WHERE ' . ($idKhoa === null ? '' : 'id_khoa = ? AND ') . 'update_at >= ? AND update_at < ?
                AND validation_result IS NOT NULL AND validation_result <> \'\'
              ORDER BY update_at DESC, id DESC'
         );
         if (!$statement) throw new RuntimeException('Không thể chuẩn bị dữ liệu lỗi của khoa.');
-        $statement->bind_param('sss', $idKhoa, $from, $to);
+        if ($idKhoa === null) $statement->bind_param('ss', $from, $to);
+        else $statement->bind_param('sss', $idKhoa, $from, $to);
         try {
             if (!$statement->execute()) throw new RuntimeException('Không thể truy vấn dữ liệu lỗi của khoa.');
-            $result = $statement->get_result();
-            if (!$result) throw new RuntimeException('Không thể tải dữ liệu lỗi của khoa.');
-            $files = array();
-            while ($file = $result->fetch_assoc()) $files[] = $file;
-            $result->free();
-            return self::buildHosoExportErrors($files, $period);
+            return self::buildHosoExportErrors($this->streamStatementRows($statement), $period);
         } finally {
             $statement->close();
         }
     }
 
     /** Chỉ đếm lỗi thật (không đếm warning); nhóm theo XML + trường + nội dung + quy tắc. */
-    public static function buildHosoExportErrors(array $files, $period)
+    public static function buildHosoExportErrors(iterable $files, $period)
     {
         if ($period !== 'day' && $period !== 'month') {
             throw new RuntimeException('Hình thức xuất Excel không hợp lệ.');
@@ -670,16 +919,17 @@ class FilePeer
         return $rows;
     }
 
-    /** Trả về hồ sơ nếu ID thực sự thuộc khoa đã cho; không có quyền admin bỏ qua. */
+    /** Giới hạn theo khoa đã xác thực; null là phạm vi toàn viện. */
     public function getByIdForKhoa($id, $idKhoa)
     {
         $statement = $this->connection->prepare(
             'SELECT id, ten, ma_lk AS ma_lk, ma_bn AS ma_bn, ho_ten, thongtin_bn, file_path, processing_status, validation_result,
                     id_khoa, da_day_cong, update_at
-             FROM `file` WHERE id = ? AND id_khoa = ? LIMIT 1'
+             FROM `file` WHERE id = ?' . ($idKhoa === null ? '' : ' AND id_khoa = ?') . ' LIMIT 1'
         );
         if (!$statement) throw new RuntimeException('Không thể đọc hồ sơ.');
-        $statement->bind_param('is', $id, $idKhoa);
+        if ($idKhoa === null) $statement->bind_param('i', $id);
+        else $statement->bind_param('is', $id, $idKhoa);
         $statement->execute();
         $result = $statement->get_result();
         $row = $result ? $result->fetch_assoc() : null;
@@ -695,11 +945,12 @@ class FilePeer
         $to = date('Y-m-d 00:00:00', strtotime($date . ' +1 day'));
         $statement = $this->connection->prepare(
             'SELECT id FROM `file`
-             WHERE id_khoa = ? AND update_at >= ? AND update_at < ? AND da_day_cong = 0
+             WHERE ' . ($idKhoa === null ? '' : 'id_khoa = ? AND ') . 'update_at >= ? AND update_at < ? AND da_day_cong = 0
              ORDER BY id ASC LIMIT ' . $limit
         );
         if (!$statement) throw new RuntimeException('Không thể lấy danh sách hồ sơ cần xóa.');
-        $statement->bind_param('sss', $idKhoa, $from, $to);
+        if ($idKhoa === null) $statement->bind_param('ss', $from, $to);
+        else $statement->bind_param('sss', $idKhoa, $from, $to);
         $statement->execute();
         $result = $statement->get_result();
         $ids = array();
@@ -720,12 +971,13 @@ class FilePeer
                 'SELECT f.id, f.ten, f.ma_lk AS ma_lk, f.file_path, kp.ten AS khoa_name
                  FROM `file` f
                  LEFT JOIN `khoa_phong` kp ON kp.ma = f.id_khoa
-                 WHERE f.id = ? AND f.id_khoa = ?
+                 WHERE f.id = ?' . ($idKhoa === null ? '' : ' AND f.id_khoa = ?') . '
                    AND f.update_at >= ? AND f.update_at < ? AND f.da_day_cong = 0
                  LIMIT 1 FOR UPDATE'
             );
             if (!$select) throw new RuntimeException('Không thể đọc hồ sơ cần xóa.');
-            $select->bind_param('isss', $id, $idKhoa, $from, $to);
+            if ($idKhoa === null) $select->bind_param('iss', $id, $from, $to);
+            else $select->bind_param('isss', $id, $idKhoa, $from, $to);
             $select->execute();
             $file = $select->get_result()->fetch_assoc();
             $select->close();
@@ -865,13 +1117,17 @@ class FilePeer
             // Bỏ qua thống kê khi chỉ lấy dữ liệu báo cáo.
             if (!$reportOnly) {
 
-                $summary['error_count'] += isset($item['error_count'])
-                    ? (int) $item['error_count']
-                    : (is_array($errors) ? count($errors) : 0);
-
-                $summary['warning_count'] += isset($item['warning_count'])
-                    ? (int) $item['warning_count']
-                    : 0;
+                $fallbackErrors = 0;
+                $fallbackWarnings = 0;
+                if (!isset($item['error_count']) || !isset($item['warning_count'])) {
+                    foreach (is_array($errors) ? $errors : array() as $error) {
+                        if (!is_array($error)) continue;
+                        if (strtolower((string) ($error['severity'] ?? '')) === 'warning') $fallbackWarnings++;
+                        else $fallbackErrors++;
+                    }
+                }
+                $summary['error_count'] += max(0, (int) ($item['error_count'] ?? $fallbackErrors));
+                $summary['warning_count'] += max(0, (int) ($item['warning_count'] ?? $fallbackWarnings));
             }
 
             foreach (['valid_fields', 'errors'] as $collectionName) {
@@ -964,30 +1220,345 @@ class FilePeer
 
 
 
+    // Current correction state. Legacy records are evaluated only until backfilled.
+    public function correctionSnapshot(array $file)
+    {
+        if (isset($file['correction_status'])) {
+            return array(
+                'status' => (int) $file['correction_status'],
+                'errors' => (int) $file['error_count'],
+                'warnings' => (int) $file['warning_count'],
+                'count' => (int) $file['correction_count'],
+                'corrected_at' => $file['corrected_at'],
+                'previous_error_detail' => $file['previous_error_detail'],
+                'summary' => $file['report_summary'] ?: $this->nextCorrectionState(
+                    json_decode((string) ($file['validation_result'] ?? ''), true),
+                    $file['thongtin_bn'] ?? null
+                )['summary']
+            );
+        }
+        $validation = json_decode((string) ($file['validation_result'] ?? ''), true);
+        $state = $this->nextCorrectionState($validation, $file['thongtin_bn'] ?? null);
+        $id = (int) $file['id'];
+        $maLk = $file['ma_lk'];
+        $query = $this->connection->prepare(
+            'SELECT old_validation_result FROM file_history
+             WHERE file_id = ? AND ma_lk = ? ORDER BY replaced_at DESC, id DESC'
+        );
+        $query->bind_param('is', $id, $maLk);
+        $query->execute();
+        $history = $query->get_result();
+        $previousFailed = false;
+        $first = true;
+        while ($row = $history->fetch_assoc()) {
+            $old = $this->fileSummaryFromValidation($row['old_validation_result']);
+            if ($first) {
+                $previousFailed = $old['error_count'] > 0;
+                $first = false;
+            }
+            if ($old['error_count'] > 0) {
+                $state['count']++;
+                if ($state['previous_error_detail'] === null) {
+                    $state['previous_error_detail'] = $old['error_fields'] ?: null;
+                }
+            }
+        }
+        $query->close();
+        $query = $this->connection->prepare(
+            "SELECT action, error_detail, created_at FROM file_audit_logs
+             WHERE file_id = ? AND ma_lk = ?
+             AND action IN ('CREATE', 'UPDATE', 'REVALIDATE', 'REVALIDATE_BEFORE')
+             ORDER BY created_at DESC, id DESC"
+        );
+        $query->bind_param('is', $id, $maLk);
+        $query->execute();
+        $audit = $query->get_result();
+        $lastSuccess = null;
+        $hadError = false;
+        while ($row = $audit->fetch_assoc()) {
+            if (trim((string) $row['error_detail']) !== '') {
+                $state['previous_error_detail'] = $row['error_detail'];
+                $hadError = true;
+                break;
+            }
+            if ($row['action'] === 'UPDATE' || $row['action'] === 'REVALIDATE') {
+                $lastSuccess = $row['created_at'];
+            }
+        }
+        $query->close();
+        if ($state['status'] !== null) {
+            $state['status'] = $state['errors'] > 0
+                ? ($previousFailed ? 2 : 1)
+                : (($previousFailed || $hadError || $state['count'] > 0) ? 3 : 0);
+            if ($state['status'] === 3 && $hadError) $state['corrected_at'] = $lastSuccess;
+        }
+        return $state;
+    }
+
+    private function nextCorrectionState($validation, $patientInfo, array $old = null, $replacement = false)
+    {
+        $summary = $this->fileSummaryFromValidation($validation, $patientInfo);
+        $errors = $summary['error_count'];
+        $warnings = $summary['warning_count'];
+        $valid = is_array($validation) && count(array_filter($validation, 'is_array')) > 0;
+        $status = null;
+        $count = $old['count'] ?? 0;
+        $correctedAt = $old['corrected_at'] ?? null;
+        $detail = $old['previous_error_detail'] ?? null;
+        if ($replacement && ($old['errors'] ?? 0) > 0) $count++;
+        if ($valid) {
+            if ($errors > 0) {
+                $status = ($replacement ? ($old['errors'] ?? 0) > 0 : ($old['status'] ?? null) === 2) ? 2 : 1;
+                require_once __DIR__ . '/../common/XmlFileRevalidationService.php';
+                $detail = XmlFileRevalidationService::errorDetail($validation) ?: ($summary['error_fields'] ?: $detail);
+            } else {
+                $status = (($old['errors'] ?? 0) > 0 || ($old['status'] ?? null) === 3 || $count > 0 || $detail !== null) ? 3 : 0;
+                if ($status === 3 && ($old['errors'] ?? 0) > 0) $correctedAt = date('Y-m-d H:i:s');
+            }
+        }
+        return array(
+            'status' => $status, 'errors' => $errors, 'warnings' => $warnings,
+            'count' => $count, 'corrected_at' => $correctedAt,
+            'previous_error_detail' => $detail,
+            'summary' => json_encode(array_intersect_key($summary, array_flip(array(
+                'ma_the_bhyt', 'ngay_vao', 'ngay_ra', 'error_fields', 'total_amount'
+            ))), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)
+        );
+    }
+
+    public function correctionAuditChange($before, $fileId, $startedAt)
+    {
+        $after = $this->getById($fileId);
+        return array(
+            'old' => $before,
+            'new' => $this->correctionSnapshot($after),
+            'duration_ms' => (int) round((microtime(true) - $startedAt) * 1000)
+        );
+    }
+
+    // Backfill in small transactions; a concurrent import/revalidation uses the same lock.
+    public function backfillCorrectionStates($batchSize = 200, &$busyCount = 0)
+    {
+        $lastId = 0;
+        $updated = 0;
+        $busyCount = 0;
+        $batchSize = max(1, min(1000, (int) $batchSize));
+        do {
+            $query = $this->connection->prepare(
+                'SELECT id, ma_lk AS ma_lk FROM file WHERE id > ? AND correction_status IS NULL ORDER BY id LIMIT ?'
+            );
+            $query->bind_param('ii', $lastId, $batchSize);
+            $query->execute();
+            $rows = $query->get_result()->fetch_all(MYSQLI_ASSOC);
+            $query->close();
+            foreach ($rows as $row) {
+                $lastId = (int) $row['id'];
+                try {
+                    $lock = $this->acquireImportLock($row['ma_lk']);
+                } catch (XmlImportBusyException $exception) {
+                    $busyCount++;
+                    continue;
+                }
+                try {
+                    $this->beginImportTransaction();
+                    $current = $this->getByMaLk($row['ma_lk'], true);
+                    if ($current && (int) $current['id'] === $lastId && $current['correction_status'] === null) {
+                        $state = $this->correctionSnapshot($current);
+                        if ($state['status'] !== null) {
+                            $statement = $this->connection->prepare(
+                                'UPDATE file SET correction_status=?, error_count=?, warning_count=?, correction_count=?,
+                                 corrected_at=?, previous_error_detail=?, report_summary=?, update_at=update_at WHERE id=?'
+                            );
+                            $statement->bind_param('iiiisssi', $state['status'], $state['errors'], $state['warnings'],
+                                $state['count'], $state['corrected_at'], $state['previous_error_detail'], $state['summary'], $lastId);
+                            if (!$statement->execute()) throw new RuntimeException('Cannot backfill correction state.');
+                            $statement->close();
+                            $updated++;
+                        }
+                    }
+                    $this->commitImportTransaction();
+                } catch (Throwable $exception) {
+                    $this->rollbackImportTransaction();
+                    throw $exception;
+                } finally {
+                    $this->releaseImportLock($lock);
+                }
+            }
+        } while (count($rows) === $batchSize);
+        return $updated;
+    }
+
+    // Persist only the fields consumed by error reports, with the per-file summary once.
+    private function compactReportErrors($validation, $patientInfo)
+    {
+        $errors = array();
+        foreach (is_array($validation) ? $validation : array() as $item) {
+            if (!is_array($item) || !is_array($item['errors'] ?? null)) continue;
+            foreach ($item['errors'] as $error) {
+                if (!is_array($error)) continue;
+                $value = $error['value'] ?? null;
+                $errors[] = array(
+                    'xml' => (string) ($item['file_type'] ?? ''),
+                    'field' => (string) ($error['field_name'] ?? $error['display_name'] ?? ''),
+                    'value' => is_scalar($value) ? (string) $value : '',
+                    'error' => (string) ($error['message'] ?? 'Lỗi validation'),
+                    'rule_id' => isset($error['rule_id']) ? (int) $error['rule_id'] : null,
+                    'rule_name' => (string) ($error['display_name'] ?? ''),
+                    'severity' => (string) ($error['severity'] ?? 'error')
+                );
+            }
+        }
+        if (!$errors) return array();
+        $summary = $this->fileSummaryFromValidation($validation, $patientInfo, true);
+        return array('summary' => array_intersect_key($summary, array_flip(array(
+            'ma_the_bhyt', 'ngay_vao', 'ngay_ra', 'total_amount'
+        ))), 'errors' => $errors);
+    }
+
+    private function encodeReportErrors($validation, $patientInfo)
+    {
+        return json_encode($this->compactReportErrors($validation, $patientInfo),
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+    }
+
+    public function backfillReportErrors($batchSize = 200, &$busyCount = 0)
+    {
+        $lastId = 0;
+        $updated = 0;
+        $busyCount = 0;
+        $batchSize = max(1, min(1000, (int) $batchSize));
+        $query = $this->connection->prepare('SELECT id, ma_lk FROM file WHERE id > ? AND report_errors IS NULL ORDER BY id LIMIT ?');
+        $query->bind_param('ii', $lastId, $batchSize);
+        $read = $this->connection->prepare('SELECT validation_result, thongtin_bn FROM file WHERE id=? AND report_errors IS NULL FOR UPDATE');
+        $read->bind_param('i', $lastId);
+        $write = $this->connection->prepare('UPDATE file SET report_errors=?, report_errors_revision=report_errors_revision+1, update_at=update_at WHERE id=?');
+        $write->bind_param('si', $compact, $lastId);
+        try {
+            do {
+                $query->execute();
+                $rows = $query->get_result()->fetch_all(MYSQLI_ASSOC);
+                foreach ($rows as $row) {
+                    $lastId = (int) $row['id'];
+                    try {
+                        $lock = $this->acquireImportLock($row['ma_lk']);
+                    } catch (XmlImportBusyException $exception) {
+                        $busyCount++;
+                        continue;
+                    }
+                    try {
+                        $this->connection->begin_transaction();
+                        $read->execute();
+                        $current = $read->get_result()->fetch_assoc();
+                        if ($current) {
+                            $validation = json_decode((string) $current['validation_result'], true);
+                            $compact = $this->encodeReportErrors($validation, $current['thongtin_bn']);
+                            $write->execute();
+                            $updated += $write->affected_rows;
+                        }
+                        $this->connection->commit();
+                    } catch (Throwable $exception) {
+                        $this->connection->rollback();
+                        throw $exception;
+                    } finally {
+                        $this->releaseImportLock($lock);
+                    }
+                }
+            } while (count($rows) === $batchSize);
+        } finally {
+            $query->close();
+            $read->close();
+            $write->close();
+        }
+        return $updated;
+    }
+
     public function getErrorReportRows($date, $to = null, $idKhoa = null)
+    {
+        return iterator_to_array($this->streamErrorReportRows($date, $to, $idKhoa), false);
+    }
+
+    public function getCachedReportChart($date, $to = null, $idKhoa = null)
+    {
+        $to = $to ?: date('Y-m-d', strtotime($date . ' +1 day'));
+        $path = $this->fileListCachePath($date . '|' . $to,
+            'report-chart|' . ($idKhoa === null ? 'all' : 'khoa|' . $idKhoa));
+        $lock = @fopen($path . '.lock', 'c');
+        $locked = $lock && flock($lock, LOCK_EX);
+        try {
+            $version = $locked ? $this->getFileDataVersion() : null;
+            if ($version !== null && is_file($path) && time() - (int) @filemtime($path) < 60) {
+                $cached = json_decode((string) @file_get_contents($path));
+                if (is_object($cached) && ($cached->version ?? null) === $version
+                    && is_object($cached->chart ?? null) && is_object($cached->statistics ?? null)) {
+                    return array('success' => true, 'chart' => $cached->chart,
+                        'statistics' => (array) $cached->statistics);
+                }
+            }
+            $response = array('success' => true,
+                'chart' => $this->getErrorReportChart($date, $to, $idKhoa),
+                'statistics' => $this->getReportStatistics($date, $to, $idKhoa));
+            if ($version !== null && $version === $this->getFileDataVersion()) {
+                $encoded = json_encode(array('version' => $version) + $response);
+                if ($encoded !== false) @file_put_contents($path, $encoded, LOCK_EX);
+            }
+            return $response;
+        } finally {
+            if ($lock) {
+                if ($locked) flock($lock, LOCK_UN);
+                fclose($lock);
+            }
+        }
+    }
+
+    public function getErrorReportChart($date, $to = null, $idKhoa = null)
+    {
+        $rules = array();
+        $seen = array();
+        foreach ($this->streamErrorReportRows($date, $to, $idKhoa) as $row) {
+            $key = $row['rule_id'] === null ? 'unknown' : (string) $row['rule_id'];
+            if (!isset($rules[$key])) {
+                $rules[$key] = array('count' => 0, 'name' => '', 'severity' => 'error', 'cost' => 0);
+            }
+            $rule = &$rules[$key];
+            $rule['count']++;
+            $rule['name'] = $row['error'] !== '' ? $row['error']
+                : ($row['rule_name'] !== '' ? $row['rule_name'] : 'Lỗi validation');
+            if (strtolower($row['severity']) === 'warning') $rule['severity'] = 'warning';
+            $fileKey = $row['ma_lk'] !== '' ? $row['ma_lk'] : $row['ma_bn'];
+            if ($fileKey !== '' && !isset($seen[$key][$fileKey])) {
+                $seen[$key][$fileKey] = true;
+                $rule['cost'] += is_numeric($row['total_amount']) ? (float) $row['total_amount'] : 0;
+            }
+            unset($rule);
+        }
+        return (object) $rules;
+    }
+
+    private function streamErrorReportRows($date, $to = null, $idKhoa = null)
     {
         $to = $to ?: date('Y-m-d', strtotime($date . ' +1 day'));
 
+        $usable = "CASE WHEN JSON_VALID(f.report_errors) THEN (
+            (JSON_TYPE(f.report_errors) = 'ARRAY' AND JSON_LENGTH(f.report_errors) = 0)
+            OR (JSON_TYPE(JSON_EXTRACT(f.report_errors, '$.errors')) = 'ARRAY'
+                AND JSON_CONTAINS_PATH(f.report_errors, 'all', '$.summary.ma_the_bhyt',
+                    '$.summary.ngay_vao', '$.summary.ngay_ra', '$.summary.total_amount'))
+        ) ELSE 0 END";
         $sql = "
-            SELECT
-                ma_lk,
-                ma_bn,
-                ngay_lap,
-                processing_status,
-                validation_result,
-                thongtin_bn
-            FROM `file`
-            WHERE update_at >= ?
-            AND update_at < ?
-            AND validation_result IS NOT NULL
-            AND validation_result <> ''
+            SELECT f.ma_lk, f.ma_bn, f.ngay_lap, f.processing_status,
+                CASE WHEN $usable THEN f.report_errors ELSE NULL END,
+                raw.validation_result, raw.thongtin_bn
+            FROM `file` f
+            LEFT JOIN `file` raw ON raw.id = f.id AND NOT COALESCE(($usable), 0)
+            WHERE f.update_at >= ? AND f.update_at < ?
+            AND (f.correction_status IS NULL OR f.error_count > 0 OR f.warning_count > 0)
         ";
 
         if ($idKhoa !== null) {
-            $sql .= " AND id_khoa = ?";
+            $sql .= " AND f.id_khoa = ?";
         }
 
-        $sql .= " ORDER BY update_at DESC, id DESC";
+        $sql .= " ORDER BY f.update_at DESC, f.id DESC";
 
 
         $statement = $this->connection->prepare($sql);
@@ -1018,6 +1589,7 @@ class FilePeer
                 $maBn,
                 $ngayLap,
                 $processingStatus,
+                $reportErrorsJson,
                 $validationJson,
                 $thongtinBn
             )) {
@@ -1026,116 +1598,26 @@ class FilePeer
                 );
             }
 
-            $reportRows = [];
-
             while ($statement->fetch()) {
-
-                // JSON chỉ decode một lần.
-                $validation = json_decode(
-                    (string) $validationJson,
-                    true
+                $compact = $reportErrorsJson === null
+                    ? $this->compactReportErrors(json_decode((string) $validationJson, true), $thongtinBn)
+                    : json_decode($reportErrorsJson, true);
+                if (empty($compact['errors'])) continue;
+                $summary = $compact['summary'];
+                $rowTemplate = array(
+                    'ma_lk' => (string) $maLk,
+                    'ma_bn' => (string) ($maBn ?? ''),
+                    'ma_the_bhyt' => $summary['ma_the_bhyt'],
+                    'ngay_vao' => $summary['ngay_vao'],
+                    'ngay_ra' => $summary['ngay_ra'],
+                    'total_amount' => $summary['total_amount'],
+                    'xml' => '', 'field' => '', 'value' => '', 'error' => '',
+                    'rule_id' => null, 'rule_name' => '', 'severity' => 'error', 'notes' => '',
+                    'date' => $this->formatDocumentDate($ngayLap),
+                    'status' => $processingStatus === 'failed' ? 'CHƯA FIX' : 'ĐÃ FIX'
                 );
-
-                if (!is_array($validation) || !$validation) {
-                    continue;
-                }
-
-                $rowTemplate = null;
-
-                foreach ($validation as $validationItem) {
-
-                    if (!is_array($validationItem)) {
-                        continue;
-                    }
-
-                    $errors = $validationItem['errors'] ?? null;
-
-                    if (!is_array($errors) || !$errors) {
-                        continue;
-                    }
-
-                    $xmlType = (string) (
-                        $validationItem['file_type'] ?? ''
-                    );
-
-                    foreach ($errors as $error) {
-
-                        if (!is_array($error)) {
-                            continue;
-                        }
-
-                        // Chỉ xử lý dữ liệu chung một lần/hồ sơ.
-                        if ($rowTemplate === null) {
-
-                            $summary = $this->fileSummaryFromValidation(
-                                $validation,
-                                $thongtinBn,
-                                true
-                            );
-
-                            $rowTemplate = [
-                                'ma_lk' => (string) $maLk,
-                                'ma_bn' => (string) ($maBn ?? ''),
-
-                                'ma_the_bhyt' => $summary['ma_the_bhyt'],
-                                'ngay_vao' => $summary['ngay_vao'],
-                                'ngay_ra' => $summary['ngay_ra'],
-                                'total_amount' => $summary['total_amount'],
-
-                                'xml' => '',
-                                'field' => '',
-                                'value' => '',
-                                'error' => '',
-                                'rule_id' => null,
-                                'rule_name' => '',
-                                'severity' => 'error',
-                                'notes' => '',
-
-                                'date' => $this->formatDocumentDate(
-                                    $ngayLap
-                                ),
-
-                                'status' => $processingStatus === 'failed'
-                                    ? 'CHƯA FIX'
-                                    : 'ĐÃ FIX'
-                            ];
-                        }
-
-                        // Sao chép mẫu theo cơ chế copy-on-write.
-                        $row = $rowTemplate;
-
-                        $row['xml'] = $xmlType;
-
-                        $row['field'] = (string) (
-                            $error['field_name']
-                            ?? $error['display_name']
-                            ?? ''
-                        );
-
-                        $value = $error['value'] ?? null;
-
-                        $row['value'] = is_scalar($value)
-                            ? (string) $value
-                            : '';
-
-                        $row['error'] = (string) (
-                            $error['message'] ?? 'Lỗi validation'
-                        );
-
-                        $row['rule_id'] = isset($error['rule_id'])
-                            ? (int) $error['rule_id']
-                            : null;
-
-                        $row['rule_name'] = (string) (
-                            $error['display_name'] ?? ''
-                        );
-
-                        $row['severity'] = (string) (
-                            $error['severity'] ?? 'error'
-                        );
-
-                        $reportRows[] = $row;
-                    }
+                foreach ($compact['errors'] as $error) {
+                    yield array_replace($rowTemplate, $error);
                 }
             }
 
@@ -1145,71 +1627,268 @@ class FilePeer
                 );
             }
 
-            return $reportRows;
-
         } finally {
             $statement->close();
         }
     }
 
-    public function getAllFileReportRows($date, $to = null, $idKhoa = null)
+    private function reportFileFilter($date, $to, $idKhoa)
     {
         $to = $to ?: date('Y-m-d', strtotime($date . ' +1 day'));
-        $sql = 'SELECT f.ma_lk AS ma_lk, f.ma_bn AS ma_bn, f.ngay_lap AS ngay_lap, f.processing_status, f.validation_result, f.thongtin_bn,
-                    f.id_khoa, kp.ten AS khoa_name,
-                    (SELECT h.old_validation_result FROM file_history h
-                        WHERE h.file_id = f.id AND h.ma_lk = f.ma_lk COLLATE utf8mb4_unicode_ci
-                        ORDER BY h.replaced_at DESC, h.id DESC LIMIT 1) AS previous_validation,
-                    (SELECT l.error_detail
-                        FROM file_audit_logs l
-                        WHERE l.file_id = f.id AND l.ma_lk = f.ma_lk COLLATE utf8mb4_unicode_ci
-                        AND l.action IN (\'CREATE\', \'UPDATE\', \'REVALIDATE\', \'REVALIDATE_BEFORE\')
-                        AND l.error_detail IS NOT NULL
-                        AND TRIM(l.error_detail) <> \'\'
-                        ORDER BY l.created_at DESC, l.id DESC
-                        LIMIT 1) AS previous_error_detail
-                FROM `file` f
-                LEFT JOIN `khoa_phong` kp ON kp.ma = f.id_khoa
-                WHERE f.update_at >= ? AND f.update_at < ?';
-        if ($idKhoa !== null) $sql .= ' AND f.id_khoa = ?';
-        $sql .= ' ORDER BY f.update_at DESC, f.id DESC';
+        $where = 'f.update_at >= ? AND f.update_at < ?';
+        $params = array($date, $to);
+        if ($idKhoa !== null) {
+            $where .= ' AND f.id_khoa = ?';
+            $params[] = $idKhoa;
+        }
+        return array($where, $params);
+    }
 
-        $statement = $this->connection->prepare($sql);
-        if (!$statement) throw new RuntimeException('Không thể chuẩn bị dữ liệu tổng hợp file.');
-        if ($idKhoa !== null) $statement->bind_param('sss', $date, $to, $idKhoa);
-        else $statement->bind_param('ss', $date, $to);
-        $statement->execute();
+    private function reportFileRows($where, array $params, $chartOnly, $order, $limit = '')
+    {
+        $usable = $this->usableListSummary();
+        $sql = 'SELECT f.id, f.ma_lk AS ma_lk, f.ma_bn AS ma_bn, f.ngay_lap AS ngay_lap,
+                    raw.validation_result, raw.thongtin_bn,
+                    f.id_khoa, kp.ten AS khoa_name, f.correction_status, f.error_count, f.warning_count,
+                    f.correction_count, f.corrected_at, f.previous_error_detail,
+                    CASE WHEN ' . $usable . ' THEN f.report_summary ELSE NULL END AS report_summary
+                FROM `file` f
+                LEFT JOIN `file` raw ON raw.id = f.id AND NOT ' . $usable . '
+                LEFT JOIN `khoa_phong` kp ON kp.ma = f.id_khoa
+                WHERE ' . $where . ' ORDER BY ' . $order . $limit;
+        $statement = $this->listStatement($sql, $params);
         $result = $statement->get_result();
         if (!$result) throw new RuntimeException('Không thể tải dữ liệu tổng hợp file.');
 
         $rows = array();
         while ($file = $result->fetch_assoc()) {
-            $summary = $this->fileSummaryFromValidation($file['validation_result'], $file['thongtin_bn']);
-            $hasCurrentErrors = (int) $summary['error_count'] > 0;
-            $previous = $this->fileSummaryFromValidation($file['previous_validation']);
-            $previousVersionFailed = (int) $previous['error_count'] > 0;
-            $hadPreviousErrors = $previousVersionFailed || trim((string) $file['previous_error_detail']) !== '';
-            $correctionStatus = $hasCurrentErrors
-                ? ($previousVersionFailed ? 'SUA_CHUA_DAT' : 'CHUA_SUA')
-                : ($hadPreviousErrors ? 'DA_SUA' : 'KHONG_LOI');
-            $rows[] = array(
+            $state = $this->correctionSnapshot($file);
+            $summary = json_decode($state['summary'], true);
+            $correctionStatus = $state['status'] === null ? 'CHUA_XAC_DINH'
+                : array(0 => 'KHONG_LOI', 1 => 'CHUA_SUA', 2 => 'SUA_CHUA_DAT', 3 => 'DA_SUA')[$state['status']];
+            $row = array(
+                'id' => (int) $file['id'],
                 'ma_lk' => (string) $file['ma_lk'], 'ma_bn' => (string) ($file['ma_bn'] ?: ''),
                 'id_khoa' => (string) ($file['id_khoa'] ?: ''),
                 'khoa_name' => (string) ($file['khoa_name'] ?: ''),
                 'ma_the_bhyt' => $summary['ma_the_bhyt'], 'ngay_vao' => $summary['ngay_vao'],
-                'ngay_ra' => $summary['ngay_ra'], 'error_count' => $summary['error_count'],
-                'warning_count' => $summary['warning_count'],
+                'ngay_ra' => $summary['ngay_ra'], 'error_count' => $state['errors'],
+                'warning_count' => $state['warnings'],
                 'error_fields' => $summary['error_fields'],
-                'previous_error_detail' => trim((string) $file['previous_error_detail']) !== ''
-                    ? (string) $file['previous_error_detail'] : $previous['error_fields'],
+                'previous_error_detail' => (string) $state['previous_error_detail'],
+                'correction_count' => $state['count'], 'corrected_at' => $state['corrected_at'],
                 'correction_status' => $correctionStatus,
                 'total_amount' => $summary['total_amount'], 'date' => $this->formatDocumentDate($file['ngay_lap'])
             );
+            if ($chartOnly) {
+                $row = array_intersect_key($row, array_flip(array('id', 'ma_lk', 'ma_bn', 'ngay_vao', 'ngay_ra',
+                    'error_count', 'warning_count', 'error_fields', 'previous_error_detail', 'correction_status', 'total_amount')));
+            }
+            $rows[] = $row;
         }
 
         $result->free();
         $statement->close();
         return $rows;
+    }
+
+    public function getAllFileReportRows($date, $to = null, $idKhoa = null, $chartOnly = false)
+    {
+        list($where, $params) = $this->reportFileFilter($date, $to, $idKhoa);
+        return $this->reportFileRows($where, $params, $chartOnly, 'f.update_at DESC, f.id DESC');
+    }
+
+    public function getReportFileDetail($date, $to, $idKhoa, $id)
+    {
+        list($where, $params) = $this->reportFileFilter($date, $to, $idKhoa);
+        $params[] = $id;
+        $statement = $this->listStatement('SELECT f.id, f.ten, f.ma_lk, f.ma_bn, f.ho_ten, f.thongtin_bn, f.id_khoa, kp.ten AS khoa_name,
+            f.validation_result, f.correction_status, f.error_count, f.warning_count, f.correction_count,
+            f.corrected_at, f.previous_error_detail, f.report_summary FROM `file` f
+            LEFT JOIN `khoa_phong` kp ON kp.ma = f.id_khoa WHERE ' . $where . ' AND f.id = ? LIMIT 1', $params);
+        try {
+            $file = $statement->get_result()->fetch_assoc();
+        } finally {
+            $statement->close();
+        }
+        if (!$file) return null;
+
+        $validation = json_decode((string) $file['validation_result'], true);
+        $stored = json_decode((string) $file['thongtin_bn'], true);
+        if (!is_array($stored)) $stored = array();
+        if (empty($stored['maThe'])) {
+            $stored['maThe'] = $stored['MA_THE_BHYT'] ?? $stored['ma_the_bhyt'] ?? '';
+        }
+        $summary = $this->fileSummaryFromValidation($validation, $stored);
+        $state = $this->correctionSnapshot($file);
+        foreach (array('ngayVao' => 'ngay_vao', 'ngayRa' => 'ngay_ra') as $key => $target) {
+            if ($summary[$target] === '' && isset($stored[$key]) && is_scalar($stored[$key])) {
+                $summary[$target] = trim((string) $stored[$key]);
+            }
+        }
+        foreach (array('ho_ten' => 'hoTen', 'ma_bn' => 'maBn') as $column => $key) {
+            if (trim((string) $file[$column]) === '' && isset($stored[$key]) && is_scalar($stored[$key])) {
+                $file[$column] = trim((string) $stored[$key]);
+            }
+        }
+        foreach (is_array($validation) ? $validation : array() as $group) {
+            if (!is_array($group) || strtoupper((string) ($group['file_type'] ?? '')) !== 'XML1') continue;
+            foreach (array('valid_fields', 'errors') as $collection) {
+                foreach (is_array($group[$collection] ?? null) ? $group[$collection] : array() as $field) {
+                    if (!is_array($field) || !is_scalar($field['value'] ?? null)) continue;
+                    $column = array('HO_TEN' => 'ho_ten', 'MA_BN' => 'ma_bn')[$field['field_name'] ?? ''] ?? null;
+                    if ($column !== null && trim((string) $file[$column]) === '') $file[$column] = trim((string) $field['value']);
+                }
+            }
+        }
+        foreach (array('ma_the_bhyt', 'ngay_sinh', 'gioi_tinh', 'ma_so_bhxh', 'dia_chi', 'ngay_vao', 'ngay_ra') as $key) {
+            $file[$key] = $summary[$key];
+        }
+        $file['correction_status'] = $state['status'];
+        $file['error_count'] = $state['errors'];
+        $file['warning_count'] = $state['warnings'];
+        $file['correction_count'] = $state['count'];
+        $file['corrected_at'] = $state['corrected_at'];
+        $file['previous_error_detail'] = $state['previous_error_detail'];
+        unset($file['validation_result'], $file['thongtin_bn'], $file['report_summary']);
+        $file['errors'] = array();
+        foreach (is_array($validation) ? $validation : array() as $group) {
+            if (!is_array($group) || !is_array($group['errors'] ?? null)) continue;
+            foreach ($group['errors'] as $error) {
+                if (!is_array($error)) continue;
+                $file['errors'][] = array(
+                    'xml' => $group['file_type'] ?? '',
+                    'field' => $error['display_name'] ?? $error['field_name'] ?? '',
+                    'value' => $error['value'] ?? '',
+                    'message' => $error['message'] ?? '',
+                    'severity' => $error['severity'] ?? 'error',
+                    'guidance' => $error['huongxuly'] ?? ''
+                );
+            }
+        }
+        $file['validation_available'] = is_array($validation);
+        return $file;
+    }
+
+    public function getReportStatistics($date, $to = null, $idKhoa = null)
+    {
+        list($where, $params) = $this->reportFileFilter($date, $to, $idKhoa);
+        $statistics = array_fill_keys(array('KHONG_LOI', 'CHUA_SUA', 'SUA_CHUA_DAT', 'DA_SUA', 'CHUA_XAC_DINH'), 0);
+        $statuses = array('KHONG_LOI', 'CHUA_SUA', 'SUA_CHUA_DAT', 'DA_SUA');
+        $statement = $this->listStatement('SELECT f.correction_status, COUNT(*) AS total FROM `file` f WHERE '
+            . $where . ' GROUP BY f.correction_status', $params);
+        $legacy = false;
+        foreach ($statement->get_result()->fetch_all(MYSQLI_ASSOC) as $row) {
+            if ($row['correction_status'] === null) {
+                $legacy = true;
+            } else {
+                $statistics[$statuses[(int) $row['correction_status']] ?? 'CHUA_XAC_DINH'] += (int) $row['total'];
+            }
+        }
+        $statement->close();
+        if ($legacy) {
+            foreach ($this->reportFileRows($where . ' AND f.correction_status IS NULL', $params, true, 'f.id DESC') as $row) {
+                $statistics[$row['correction_status']]++;
+            }
+        }
+        $statistics['total'] = array_sum($statistics);
+        return $statistics;
+    }
+
+    private function reportPageColumns()
+    {
+        $summary = array();
+        foreach (array('ngay_vao', 'ngay_ra', 'error_fields', 'total_amount') as $field) {
+            $summary[$field] = "JSON_UNQUOTE(JSON_EXTRACT(f.report_summary, '$.$field'))";
+        }
+        return array(
+            1 => 'f.ma_lk', 2 => 'f.ma_bn',
+            3 => $summary['ngay_vao'], 4 => $summary['ngay_ra'],
+            5 => "COALESCE(NULLIF(" . $summary['error_fields'] . ", ''), NULLIF(f.previous_error_detail, ''), '-')",
+            6 => "CASE f.correction_status WHEN 0 THEN 'Không lỗi' WHEN 1 THEN 'Chưa sửa' WHEN 2 THEN 'Sửa chưa đạt' WHEN 3 THEN 'Đã sửa' ELSE 'Không xác định' END",
+            7 => $summary['total_amount']
+        );
+    }
+
+    public function getReportFilesPage($date, $to, $idKhoa, array $page)
+    {
+        $draw = max(0, is_scalar($page['draw'] ?? null) ? (int) $page['draw'] : 0);
+        $start = max(0, is_scalar($page['start'] ?? null) ? (int) $page['start'] : 0);
+        $length = max(1, min(200, is_scalar($page['length'] ?? null) ? (int) $page['length'] : 100));
+        $search = $page['search']['value'] ?? '';
+        $search = is_scalar($search) ? trim((string) $search) : '';
+        $columns = $this->reportPageColumns();
+        $order = array();
+        foreach (is_array($page['order'] ?? null) ? $page['order'] : array() as $item) {
+            if (!is_array($item) || !is_scalar($item['column'] ?? null)) continue;
+            $column = (int) $item['column'];
+            if (isset($columns[$column])) $order[$column] = ($item['dir'] ?? '') === 'desc' ? 'DESC' : 'ASC';
+        }
+        list($where, $params) = $this->reportFileFilter($date, $to, $idKhoa);
+        $statement = $this->listStatement('SELECT COUNT(*) AS total, COALESCE(SUM(NOT '
+            . $this->usableListSummary() . '), 0) AS legacy FROM `file` f WHERE ' . $where, $params);
+        $counts = $statement->get_result()->fetch_assoc();
+        $statement->close();
+        $total = (int) $counts['total'];
+        if ((int) $counts['legacy'] > 0) {
+            // Legacy XML may contain display values unavailable in SQL. Preserve correct global ordering and search.
+            $rows = $this->getAllFileReportRows($date, $to, $idKhoa, true);
+            $labels = array('KHONG_LOI' => 'Không lỗi', 'CHUA_SUA' => 'Chưa sửa', 'SUA_CHUA_DAT' => 'Sửa chưa đạt', 'DA_SUA' => 'Đã sửa', 'CHUA_XAC_DINH' => 'Không xác định');
+            $values = function ($row) use ($labels) {
+                return array(1 => $row['ma_lk'], 2 => $row['ma_bn'], 3 => $row['ngay_vao'], 4 => $row['ngay_ra'],
+                    5 => $row['error_fields'] ?: ($row['previous_error_detail'] ?: '-'),
+                    6 => $labels[$row['correction_status']], 7 => $row['total_amount']);
+            };
+            if ($search !== '') {
+                $rows = array_values(array_filter($rows, function ($row) use ($values, $search) {
+                    $cells = $values($row);
+                    foreach (array(3, 4) as $column) {
+                        $digits = preg_replace('/\D/', '', (string) $cells[$column]);
+                        if (strlen($digits) >= 8) $cells[$column] .= ' ' . substr($digits, 6, 2) . '/' . substr($digits, 4, 2) . '/' . substr($digits, 0, 4);
+                    }
+                    return mb_stripos(implode(' ', $cells), $search, 0, 'UTF-8') !== false;
+                }));
+            }
+            usort($rows, function ($a, $b) use ($order, $values) {
+                $left = $values($a);
+                $right = $values($b);
+                foreach ($order as $column => $direction) {
+                    $comparison = $column === 7 ? (float) $left[$column] <=> (float) $right[$column]
+                        : strnatcasecmp((string) $left[$column], (string) $right[$column]);
+                    if ($comparison) return $direction === 'DESC' ? -$comparison : $comparison;
+                }
+                $level = function ($row) { return $row['error_count'] > 0 ? 2 : ($row['warning_count'] > 0 ? 1 : 0); };
+                return $level($b) <=> $level($a);
+            });
+            $filtered = count($rows);
+            $rows = array_slice($rows, $start, $length);
+        } else {
+            $filtered = $total;
+            if ($search !== '') {
+                $term = '%' . str_replace(array('!', '%', '_'), array('!!', '!%', '!_'), $search) . '%';
+                $expressions = array_values($columns);
+                foreach (array(3, 4) as $column) {
+                    $digits = "REGEXP_REPLACE(" . $columns[$column] . ", '[^0-9]', '')";
+                    $expressions[] = "CONCAT(SUBSTRING($digits,6+1,2),'/',SUBSTRING($digits,5,2),'/',LEFT($digits,4))";
+                }
+                $where .= ' AND (' . implode(' OR ', array_map(function ($expression) {
+                    return "($expression) COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!'";
+                }, $expressions)) . ')';
+                $params = array_merge($params, array_fill(0, count($expressions), $term));
+                $statement = $this->listStatement('SELECT COUNT(*) AS total FROM `file` f WHERE ' . $where, $params);
+                $filtered = (int) $statement->get_result()->fetch_assoc()['total'];
+                $statement->close();
+            }
+            $sort = array();
+            foreach ($order as $column => $direction) {
+                $expression = $column === 7 ? 'CAST(' . $columns[$column] . ' AS DECIMAL(24,4))' : $columns[$column];
+                $sort[] = $expression . ' ' . $direction;
+            }
+            $sort[] = 'CASE WHEN f.error_count > 0 THEN 2 WHEN f.warning_count > 0 THEN 1 ELSE 0 END DESC';
+            $sort[] = 'f.update_at DESC, f.id DESC';
+            $rows = $this->reportFileRows($where, $params, true, implode(', ', $sort), ' LIMIT ' . $length . ' OFFSET ' . $start);
+        }
+        return array('success' => true, 'draw' => $draw, 'recordsTotal' => $total, 'recordsFiltered' => $filtered, 'data' => $rows);
     }
 
 
@@ -1284,8 +1963,12 @@ class FilePeer
     {
         $statement = $this->connection->prepare('SELECT RELEASE_LOCK(?)');
         $statement->bind_param('s', $key);
-        $statement->execute();
-        $statement->close();
+        try {
+            return $statement->execute() && $statement->bind_result($released)
+                && $statement->fetch() && (int) $released === 1;
+        } finally {
+            $statement->close();
+        }
     }
 
     public function beginImportTransaction()
@@ -1307,24 +1990,34 @@ class FilePeer
 
     public function assertImportKhoa($username, $newKhoa, $existing)
     {
-        if (trim((string) $username) === '') return; // File từ thư mục watcher nội bộ.
-        $statement = $this->connection->prepare('SELECT adminType, id_khoa FROM `user` WHERE username = ? LIMIT 1');
-        $statement->bind_param('s', $username);
-        $statement->execute();
-        $actor = $statement->get_result()->fetch_assoc();
-        $statement->close();
-        if ($actor && (int) $actor['adminType'] === 1) return;
-        $khoa = $actor ? trim((string) $actor['id_khoa']) : '';
-        if ($khoa === '' || strcasecmp($khoa, (string) $newKhoa) !== 0
-            || ($existing && strcasecmp($khoa, (string) $existing['id_khoa']) !== 0)) {
+        if (trim((string) $username) === '') {
+            $this->assertFileMutable($existing);
+            return; // File từ thư mục watcher nội bộ.
+        }
+        try {
+            $khoa = $this->getCurrentUserKhoa($username);
+        } catch (RuntimeException $exception) {
+            throw new XmlImportRejectedException($exception->getMessage(), 0, $exception);
+        }
+        if ($khoa !== null && (strcasecmp($khoa, (string) $newKhoa) !== 0
+            || ($existing && strcasecmp($khoa, (string) $existing['id_khoa']) !== 0))) {
             throw new XmlImportRejectedException('Tài khoản không có quyền import hoặc thay thế hồ sơ của khoa này.');
+        }
+        $this->assertFileMutable($existing);
+    }
+
+    public function assertFileMutable($file)
+    {
+        if ($file && !empty($file['da_day_cong'])) {
+            throw new XmlImportRejectedException('Hồ sơ đã đẩy cổng, không thể thay đổi.');
         }
     }
 
     public function getByMaLk($maLk, $forUpdate = false)
     {
         $statement = $this->connection->prepare(
-            'SELECT id, ten, ma_lk AS ma_lk, kichthuoc, file_path, processing_status, validation_result, id_khoa
+            'SELECT id, ten, ma_lk AS ma_lk, kichthuoc, file_path, processing_status, validation_result, id_khoa, da_day_cong,
+                    thongtin_bn, correction_status, error_count, warning_count, correction_count, corrected_at, previous_error_detail, report_summary
              FROM `file` WHERE ma_lk = ? LIMIT 1' . ($forUpdate ? ' FOR UPDATE' : '')
         );
         if (!$statement) {
@@ -1367,10 +2060,13 @@ class FilePeer
             throw new RuntimeException('Không thể chuyển thông tin bệnh nhân sang JSON.');
         }
 
+        $state = $this->nextCorrectionState($validationResult, $thongTinBn);
+        $reportErrors = $this->encodeReportErrors($validationResult, $thongTinBn);
         $statement = $this->connection->prepare(
             'INSERT INTO `file`
-             (ten, ma_lk, ma_bn, ho_ten, thongtin_bn, ngay_lap, kichthuoc, file_path, processing_status, validation_result, id_khoa)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+             (ten, ma_lk, ma_bn, ho_ten, thongtin_bn, ngay_lap, kichthuoc, file_path, processing_status, validation_result, id_khoa,
+              correction_status, error_count, warning_count, correction_count, corrected_at, previous_error_detail, report_summary, report_errors)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         if (!$statement) {
             throw new RuntimeException('Không thể chuẩn bị dữ liệu file.');
@@ -1389,7 +2085,8 @@ class FilePeer
             }
         }
         $idKhoaValue = $idKhoa === null ? null : (string) $idKhoa;
-        $statement->bind_param('sssssssssss', $name, $maLk, $maBn, $hoTen, $jsonThongTinBn, $ngayLap, $size, $filePath, $status, $jsonValidation, $idKhoaValue);
+        $statement->bind_param('sssssssssssiiiissss', $name, $maLk, $maBn, $hoTen, $jsonThongTinBn, $ngayLap, $size, $filePath, $status, $jsonValidation, $idKhoaValue,
+            $state['status'], $state['errors'], $state['warnings'], $state['count'], $state['corrected_at'], $state['previous_error_detail'], $state['summary'], $reportErrors);
         if (!$statement->execute()) {
             $statement->close();
             throw new RuntimeException('Không thể lưu file vào cơ sở dữ liệu.');
@@ -1430,23 +2127,35 @@ class FilePeer
             throw new RuntimeException('Không thể chuyển thông tin bệnh nhân sang JSON.');
         }
 
+        $existing = $this->getById($id);
+        $this->assertFileMutable($existing);
+        $old = $this->correctionSnapshot($existing);
+        $state = $this->nextCorrectionState($validationResult, $thongTinBn, $old, true);
+        $reportErrors = $this->encodeReportErrors($validationResult, $thongTinBn);
         $queuedFileName = basename($filePath);
         $statement = $this->connection->prepare(
             'UPDATE `file`
-             SET ten = ?, ma_bn = ?, ho_ten = ?, thongtin_bn = ?, ngay_lap = ?, kichthuoc = ?, file_path = ?, processing_status = ?, validation_result = ?, id_khoa = ?
-             WHERE id = ?'
+             SET ten = ?, ma_bn = ?, ho_ten = ?, thongtin_bn = ?, ngay_lap = ?, kichthuoc = ?, file_path = ?, processing_status = ?, validation_result = ?, id_khoa = ?,
+                 correction_status=?, error_count=?, warning_count=?, correction_count=?, corrected_at=?, previous_error_detail=?, report_summary=?, report_errors=?, report_errors_revision=report_errors_revision+1
+             WHERE id = ? AND COALESCE(da_day_cong, 0) = 0'
         );
         if (!$statement) {
             throw new RuntimeException('Không thể chuẩn bị dữ liệu import lại.');
         }
         $size = (string) $size;
         $idKhoaValue = $idKhoa === null ? null : (string) $idKhoa;
-        $statement->bind_param('ssssssssssi', $name, $maBn, $hoTen, $jsonThongTinBn, $ngayLap, $size, $filePath, $status, $jsonValidation, $idKhoaValue, $id);
+        $statement->bind_param('ssssssssssiiiissssi', $name, $maBn, $hoTen, $jsonThongTinBn, $ngayLap, $size, $filePath, $status, $jsonValidation, $idKhoaValue,
+            $state['status'], $state['errors'], $state['warnings'], $state['count'], $state['corrected_at'], $state['previous_error_detail'], $state['summary'], $reportErrors, $id);
         if (!$statement->execute()) {
             $statement->close();
             throw new RuntimeException('Không thể cập nhật file đã tồn tại.');
         }
+        $updated = $statement->affected_rows;
         $statement->close();
+        if ($updated !== 1) {
+            $this->assertFileMutable($this->getById($id));
+            throw new RuntimeException('Hồ sơ không còn khả dụng để import lại.');
+        }
 
         $this->removeUploadQueue($queuedFileName);
         $this->clearFileListCache();
@@ -1512,7 +2221,8 @@ class FilePeer
         $newPath,
         $errorDetail = null,
         $importUsername = null,
-        $khoaName = null
+        $khoaName = null,
+        array $change = null
     )
     {
         $username = $importUsername !== null ? trim((string) $importUsername)
@@ -1528,12 +2238,21 @@ class FilePeer
             }
         }
         $query = $this->connection->prepare(
-            'INSERT INTO `file_audit_logs` (file_id, ma_lk, file_name, action, username, khoa_name, file_path_old, file_path_new, error_detail)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            'INSERT INTO `file_audit_logs` (file_id, ma_lk, file_name, action, username, khoa_name, file_path_old, file_path_new, error_detail,
+              old_status, new_status, old_error_count, new_error_count, old_warning_count, new_warning_count, duration_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         if (!$query) throw new RuntimeException('Không thể chuẩn bị nhật ký truy vết.');
         $id = $fileId === null ? null : (int) $fileId;
-        $query->bind_param('issssssss', $id, $maLk, $fileName, $action, $username, $khoaName, $oldPath, $newPath, $errorDetail);
+        $oldStatus = $change['old']['status'] ?? null;
+        $newStatus = $change['new']['status'] ?? null;
+        $oldErrors = $change['old']['errors'] ?? null;
+        $newErrors = $change['new']['errors'] ?? null;
+        $oldWarnings = $change['old']['warnings'] ?? null;
+        $newWarnings = $change['new']['warnings'] ?? null;
+        $duration = $change['duration_ms'] ?? null;
+        $query->bind_param('issssssssiiiiiii', $id, $maLk, $fileName, $action, $username, $khoaName, $oldPath, $newPath, $errorDetail,
+            $oldStatus, $newStatus, $oldErrors, $newErrors, $oldWarnings, $newWarnings, $duration);
         if (!$query->execute()) throw new RuntimeException('Không thể lưu nhật ký truy vết.');
         $auditId = (int) $query->insert_id;
         $query->close();
@@ -1550,21 +2269,61 @@ class FilePeer
         return $found;
     }
 
-    public function getAuditLogs($maLk)
+    public function getAuditLogs($fileId, $idKhoa = null)
     {
-        $query = $this->connection->prepare('SELECT created_at, action, username, khoa_name, file_name, file_path_old, file_path_new, error_detail FROM file_audit_logs WHERE ma_lk = ? ORDER BY created_at DESC, id DESC');
-        if (!$query) {
-            throw new RuntimeException('Không thể tải nhật ký truy vết.');
+        $where = 'f.id = ?';
+        $params = array($fileId);
+        if ($idKhoa !== null) {
+            $where .= ' AND f.id_khoa = ?';
+            $params[] = $idKhoa;
         }
-        $query->bind_param('s', $maLk);
-        $query->execute();
-        $result = $query->get_result();
-        $rows = array();
-        while ($row = $result->fetch_assoc()) {
-            $rows[] = $row;
+        return $this->auditLogRows($where, $params) ?? array();
+    }
+
+    public function getReportFileAuditLogs($date, $to, $idKhoa, $fileId, array $pagination = null)
+    {
+        list($where, $params) = $this->reportFileFilter($date, $to, $idKhoa);
+        $params[] = $fileId;
+        $where .= ' AND f.id = ?';
+        if ($pagination === null) return $this->auditLogRows($where, $params);
+
+        $page = max(1, is_scalar($pagination['page'] ?? null) ? (int) $pagination['page'] : 1);
+        $pageSize = max(1, min(100, is_scalar($pagination['page_size'] ?? null) && $pagination['page_size'] !== '' ? (int) $pagination['page_size'] : 20));
+        $statement = $this->listStatement('SELECT COUNT(a.id) AS total FROM file f
+            LEFT JOIN file_audit_logs a ON f.id = a.file_id WHERE ' . $where . ' GROUP BY f.id', $params);
+        try {
+            $count = $statement->get_result()->fetch_assoc();
+        } finally {
+            $statement->close();
         }
-        $query->close();
-        return $rows;
+        if (!$count) return null;
+        $total = (int) $count['total'];
+        $page = min($page, max(1, (int) ceil($total / $pageSize)));
+        $offset = ($page - 1) * $pageSize;
+        $rows = $this->auditLogRows($where, $params, ' LIMIT ' . $pageSize . ' OFFSET ' . $offset);
+        return array('rows' => $rows ?? array(), 'total' => $total, 'page' => $page, 'page_size' => $pageSize);
+    }
+
+    private function auditLogRows($where, array $params, $limit = '')
+    {
+        $sql = 'SELECT a.id AS audit_id, a.created_at, a.action, a.username, a.khoa_name, a.file_name, a.error_detail,
+            a.old_status, a.new_status, a.old_error_count, a.new_error_count, a.old_warning_count, a.new_warning_count, a.duration_ms
+            FROM file f LEFT JOIN file_audit_logs a ON f.id = a.file_id WHERE ' . $where
+            . ' ORDER BY a.created_at DESC, a.id DESC' . $limit;
+        $query = $this->listStatement($sql, $params);
+        try {
+            $result = $query->get_result();
+            $rows = null;
+            while ($row = $result->fetch_assoc()) {
+                if ($rows === null) $rows = array();
+                if ($row['audit_id'] === null) continue;
+                unset($row['audit_id']);
+                $rows[] = $row;
+            }
+            return $rows;
+        } finally {
+            $query->close();
+        }
     }
 
     public function getPortalFiles($date)
@@ -1589,48 +2348,84 @@ class FilePeer
         return $rows;
     }
 
-    public function getPortalFilesByIds(array $ids, $allowWarnings = false)
+    public function getPortalConnection(): mysqli
     {
-        $ids = array_values(array_filter(array_map('intval', $ids), function ($id) {
+        return $this->connection;
+    }
+
+    public function getPortalFilesByIds(array $ids, $allowWarnings = false, $idKhoa = null, array &$rejected = array(), $forUpdate = false)
+    {
+        $rejected = array();
+        $ids = array_values(array_unique(array_filter(array_map('intval', $ids), function ($id) {
             return $id > 0;
-        }));
+        })));
         if (!$ids) {
             return array();
         }
         $idList = implode(',', $ids);
-        $q = $this->connection->prepare("SELECT f.id, f.ten, f.ma_lk, f.file_path, f.validation_result
+        $q = $this->connection->prepare("SELECT f.id, f.ten, f.ma_lk, f.file_path, f.validation_result, f.id_khoa, f.processing_status
             FROM file f
             WHERE f.id IN ($idList) AND f.da_day_cong=0
-              AND NOT EXISTS (SELECT 1 FROM cong_hoso c WHERE c.malk = f.ma_lk)");
+              AND NOT EXISTS (SELECT 1 FROM cong_hoso c WHERE c.malk = f.ma_lk)"
+            . ($idKhoa === null ? "" : " AND f.id_khoa = ?") . ($forUpdate ? " FOR UPDATE" : ""));
+        if (!$q) throw new RuntimeException('Không thể đọc hồ sơ đẩy cổng.');
+        if ($idKhoa !== null) $q->bind_param("s", $idKhoa);
         $q->execute();
         $result = $q->get_result();
         $rows = array();
+        $found = 0;
         while ($row = $result->fetch_assoc()) {
-            $validation = json_decode((string) $row['validation_result'], true);
+            $found++;
+            if ($row['processing_status'] !== 'processed') {
+                $reason = 'Hồ sơ chưa kiểm tra thành công';
+                $rejected[$reason] = ($rejected[$reason] ?? 0) + 1;
+                continue;
+            }
+            $validation = json_decode((string) $row['validation_result']);
+            $valid = is_array($validation) && count($validation) > 0;
             $hasErrors = false;
             $hasWarnings = false;
-            foreach (is_array($validation) ? $validation : array() as $item) {
-                if ((int) ($item['error_count'] ?? 0) > 0) {
-                    $hasErrors = true;
+            foreach ($valid ? $validation : array() as $item) {
+                if (!is_object($item) || !isset($item->error_count, $item->warning_count)
+                    || !is_int($item->error_count) || !is_int($item->warning_count)
+                    || $item->error_count < 0 || $item->warning_count < 0) {
+                    $valid = false;
                     break;
                 }
-                $hasWarnings = $hasWarnings || (int) ($item['warning_count'] ?? 0) > 0;
+                $hasErrors = $hasErrors || $item->error_count > 0;
+                $hasWarnings = $hasWarnings || $item->warning_count > 0;
             }
-            if (!$hasErrors && ($allowWarnings || !$hasWarnings)) {
+            if (!$valid) {
+                $reason = 'Kết quả kiểm tra không hợp lệ';
+            } elseif ($hasErrors) {
+                $reason = 'Hồ sơ còn lỗi';
+            } elseif ($hasWarnings && !$allowWarnings) {
+                $reason = 'Hồ sơ có cảnh báo cần xác nhận';
+            } else {
                 unset($row['validation_result']);
                 $rows[] = $row;
+                continue;
             }
+            $rejected[$reason] = ($rejected[$reason] ?? 0) + 1;
         }
         $q->close();
+        if ($found < count($ids)) {
+            $rejected['Hồ sơ không khả dụng hoặc đã đẩy cổng'] = count($ids) - $found;
+        }
         return $rows;
     }
 
-    public function getCongHosoData($date = null, $maLk = null, $limit = 1000)
+    public function getCongHosoData($date = null, $maLk = null, $limit = 1000, $idKhoa = null)
     {
         $limit = max(1, min(5000, (int) $limit));
         $where = array();
         $params = array();
         $types = '';
+        if ($idKhoa !== null) {
+            $where[] = 'id_khoa = ?';
+            $params[] = $idKhoa;
+            $types .= 's';
+        }
         if ($date !== null) {
             $where[] = 'ngay_day >= ? AND ngay_day < ?';
             list($from, $to) = self::khoaPeriodBounds($date, 'day');
@@ -1662,33 +2457,95 @@ class FilePeer
         return $rows;
     }
 
+    public function getPortalHistoryKhoaOptions()
+    {
+        $result = $this->connection->query('SELECT ma AS id, ten FROM khoa_phong ORDER BY ten, ma');
+        $rows = $result->fetch_all(MYSQLI_ASSOC);
+        $result->free();
+        return $rows;
+    }
+
+    public function getPortalHistoryPage($date, $period, $search, $idKhoa, $page, $pageSize, $beforeId = null)
+    {
+        list($from, $to) = self::khoaPeriodBounds($date, $period);
+        $pageSize = in_array((int) $pageSize, array(50, 100, 250), true) ? (int) $pageSize : 50;
+        $where = array('c.ngay_day >= ? AND c.ngay_day < ?');
+        $params = array($from, $to);
+        if ($idKhoa !== null) {
+            $where[] = 'c.id_khoa = ?';
+            $params[] = $idKhoa;
+        }
+        if ($search !== '') {
+            $pattern = '%' . strtr($search, array('!' => '!!', '%' => '!%', '_' => '!_')) . '%';
+            $where[] = "(c.cccd LIKE ? ESCAPE '!' OR c.malk LIKE ? ESCAPE '!' OR c.nguoi_day LIKE ? ESCAPE '!')";
+            array_push($params, $pattern, $pattern, $pattern);
+        }
+        $condition = ' WHERE ' . implode(' AND ', $where);
+        $statement = $this->connection->prepare('SELECT COUNT(*) AS total FROM cong_hoso c' . $condition);
+        try {
+            $statement->bind_param(str_repeat('s', count($params)), ...$params);
+            if (!$statement->execute()) throw new RuntimeException('Portal history count failed');
+            $total = (int) $statement->get_result()->fetch_assoc()['total'];
+        } finally {
+            $statement->close();
+        }
+        $pages = max(1, (int) ceil($total / $pageSize));
+        $page = max(1, min($pages, (int) $page));
+        $offset = ($page - 1) * $pageSize;
+        if ($beforeId !== null) {
+            $condition .= ' AND c.id < ?';
+            $params[] = $beforeId;
+            $offset = 0;
+        }
+        $statement = $this->connection->prepare(
+            'SELECT c.id, CAST(c.id AS CHAR) AS cursor_id, c.cccd, c.cccd AS ma_bn, c.malk, c.ten_file, c.nguoi_day, c.id_khoa, c.ngay_day,
+                    (SELECT kp.ten FROM khoa_phong kp WHERE kp.ma = c.id_khoa LIMIT 1) AS khoa_name
+             FROM cong_hoso c' . $condition . ' ORDER BY c.id DESC LIMIT ' . $pageSize . ' OFFSET ' . $offset
+        );
+        try {
+            $statement->bind_param(str_repeat('s', count($params)), ...$params);
+            if (!$statement->execute()) throw new RuntimeException('Portal history query failed');
+            $result = $statement->get_result();
+            $rows = $result->fetch_all(MYSQLI_ASSOC);
+            $result->free();
+        } finally {
+            $statement->close();
+        }
+        return array('data' => $rows, 'total' => $total, 'page' => $page, 'pages' => $pages, 'page_size' => $pageSize);
+    }
+
     public function markPortalPushed($id)
     {
-        $q = $this->connection->prepare('UPDATE file SET da_day_cong=1 WHERE id=?');
+        $q = $this->connection->prepare("UPDATE file SET da_day_cong=1 WHERE id=? AND da_day_cong=0 AND processing_status='processed'");
         if (!$q) {
             throw new RuntimeException('Không thể cập nhật trạng thái đẩy cổng.');
         }
         $q->bind_param('i', $id);
-        $ok = $q->execute();
-        $q->close();
-        if ($ok) {
-            $this->clearFileListCache();
+        try {
+            if (!$q->execute() || $q->affected_rows !== 1) {
+                throw new RuntimeException('Hồ sơ đã thay đổi hoặc đã đẩy cổng.');
+            }
+        } finally {
+            $q->close();
         }
-        return $ok;
+        return true;
     }
 
-    public function getById($id)
+    public function getById($id, $contentOnly = false, $idKhoa = null)
     {
+        $fields = $contentOnly ? 'id, ten, file_path, thongtin_bn, validation_result' :
+            'id, ten, ma_lk AS ma_lk, kichthuoc, file_path, processing_status,
+                    thongtin_bn, validation_result, id_khoa, da_day_cong, update_at, create_at,
+                    correction_status, error_count, warning_count, correction_count, corrected_at, previous_error_detail, report_summary';
         $statement = $this->connection->prepare(
-            'SELECT id, ten, ma_lk AS ma_lk, kichthuoc, file_path, processing_status,
-                    thongtin_bn, validation_result, id_khoa, da_day_cong, update_at, create_at
-             FROM `file` WHERE id = ? LIMIT 1'
+            'SELECT ' . $fields . ' FROM `file` WHERE id = ?' . ($idKhoa === null ? '' : ' AND id_khoa = ?') . ' LIMIT 1'
         );
         if (!$statement) {
             throw new RuntimeException('Không thể đọc dữ liệu file.');
         }
 
-        $statement->bind_param('i', $id);
+        if ($idKhoa === null) $statement->bind_param('i', $id);
+        else $statement->bind_param('is', $id, $idKhoa);
         $statement->execute();
         $result = $statement->get_result();
         $row = $result ? $result->fetch_assoc() : null;
@@ -1704,22 +2561,32 @@ class FilePeer
             throw new RuntimeException('Không thể chuyển kết quả kiểm tra sang JSON.');
         }
 
+        $file = $this->getById($id);
+        $this->assertFileMutable($file);
+        $state = $this->nextCorrectionState($validationResult, $file['thongtin_bn'], $this->correctionSnapshot($file));
+        $reportErrors = $this->encodeReportErrors($validationResult, $file['thongtin_bn']);
         $statement = $this->connection->prepare(
             'UPDATE `file`
-             SET validation_result = ?, update_at = update_at
-             WHERE id = ?'
+             SET validation_result = ?, correction_status=?, error_count=?, warning_count=?, correction_count=?,
+                 corrected_at=?, previous_error_detail=?, report_summary=?, report_errors=?, report_errors_revision=report_errors_revision+1, update_at = update_at
+             WHERE id = ? AND COALESCE(da_day_cong, 0) = 0'
         );
         if (!$statement) {
             throw new RuntimeException('Không thể chuẩn bị kết quả kiểm tra.');
         }
 
-        $statement->bind_param('si', $jsonValidation, $id);
+        $statement->bind_param('siiiissssi', $jsonValidation, $state['status'], $state['errors'], $state['warnings'], $state['count'],
+            $state['corrected_at'], $state['previous_error_detail'], $state['summary'], $reportErrors, $id);
         if (!$statement->execute()) {
             $statement->close();
             throw new RuntimeException('Không thể cập nhật kết quả kiểm tra.');
         }
-        $updated = $statement->affected_rows >= 0;
+        $updated = $statement->affected_rows === 1;
         $statement->close();
+        if (!$updated) {
+            $this->assertFileMutable($this->getById($id));
+            throw new RuntimeException('Hồ sơ không còn khả dụng để quét lại.');
+        }
         $this->clearFileListCache();
 
         return $updated;
@@ -1727,11 +2594,12 @@ class FilePeer
 
     public function updateStorageLocation($id, $filePath, $status)
     {
+        $this->assertFileMutable($this->getById($id));
         $statement = $this->connection->prepare(
             'UPDATE `file`
              SET file_path = ?, processing_status = ?, revalidation_claimed_at = NULL,
                  update_at = update_at
-             WHERE id = ?'
+             WHERE id = ? AND COALESCE(da_day_cong, 0) = 0'
         );
         if (!$statement) {
             throw new RuntimeException('Không thể chuẩn bị đường dẫn lưu file.');
@@ -1741,7 +2609,15 @@ class FilePeer
             $statement->close();
             throw new RuntimeException('Không thể cập nhật đường dẫn lưu file.');
         }
+        $updated = $statement->affected_rows;
         $statement->close();
+        if ($updated === 0) {
+            $current = $this->getById($id);
+            $this->assertFileMutable($current);
+            if (!$current || $current['file_path'] !== $filePath || $current['processing_status'] !== $status) {
+                throw new RuntimeException('Hồ sơ không còn khả dụng để cập nhật đường dẫn.');
+            }
+        }
         $this->clearFileListCache();
         return true;
     }
@@ -1764,6 +2640,7 @@ class FilePeer
         $pendingStatement = $this->connection->prepare(
             "SELECT COUNT(*) AS total FROM `file`
              WHERE update_at >= ? AND update_at < ?
+               AND COALESCE(da_day_cong, 0) = 0
                AND processing_status IN ('pending_revalidation', 'revalidating')"
              . ($idKhoa !== null ? ' AND id_khoa = ?' : '')
         );
@@ -1788,8 +2665,10 @@ class FilePeer
             "UPDATE `file`
              SET processing_status = 'pending_revalidation',
                  revalidation_claimed_at = NULL,
+                 revalidation_attempts = 0,
                  update_at = update_at
              WHERE update_at >= ? AND update_at < ?
+               AND COALESCE(da_day_cong, 0) = 0
                AND processing_status NOT IN ('pending_revalidation', 'revalidating')"
              . ($idKhoa !== null ? ' AND id_khoa = ?' : '') . "
              LIMIT 100"
@@ -1854,7 +2733,7 @@ class FilePeer
                  SET processing_status = 'pending_revalidation',
                      revalidation_claimed_at = NULL,
                      update_at = update_at
-                 WHERE processing_status = 'revalidating'
+                 WHERE processing_status = 'revalidating' AND COALESCE(da_day_cong, 0) = 0
                    AND (
                        revalidation_claimed_at IS NULL
                        OR revalidation_claimed_at < DATE_SUB(NOW(), INTERVAL " . $leaseSeconds . " SECOND)
@@ -1862,10 +2741,11 @@ class FilePeer
             )) {
                 throw new RuntimeException('Không thể phục hồi hàng đợi quét lại bị gián đoạn.');
             }
+            $recovered = $this->connection->affected_rows > 0;
 
-            $sql = "SELECT id, ten, ma_lk AS ma_lk, file_path, processing_status, validation_result, id_khoa
+            $sql = "SELECT id, ten, ma_lk AS ma_lk, file_path, processing_status, validation_result, id_khoa, revalidation_attempts
                     FROM `file`
-                    WHERE processing_status = 'pending_revalidation'";
+                    WHERE processing_status = 'pending_revalidation' AND COALESCE(da_day_cong, 0) = 0";
             if ($date !== null) $sql .= " AND update_at >= ? AND update_at < ?";
             if ($idKhoa !== null) $sql .= " AND id_khoa = ?";
             // MariaDB does not support SKIP LOCKED. The GET_LOCK mutex above
@@ -1892,6 +2772,7 @@ class FilePeer
             $ids = array();
             while ($row = $result->fetch_assoc()) {
                 $row['id'] = (int) $row['id'];
+                $row['revalidation_attempts'] = (int) $row['revalidation_attempts'] + 1;
                 $files[] = $row;
                 $ids[] = (int) $row['id'];
             }
@@ -1904,13 +2785,15 @@ class FilePeer
                     "UPDATE `file`
                      SET processing_status = 'revalidating',
                          revalidation_claimed_at = NOW(),
+                         revalidation_attempts = revalidation_attempts + 1,
                          update_at = update_at
-                     WHERE id IN (" . $idList . ")"
+                     WHERE id IN (" . $idList . ") AND COALESCE(da_day_cong, 0) = 0"
                 )) {
                     throw new RuntimeException('Không thể cập nhật hàng đợi quét lại.');
                 }
             }
             $this->connection->commit();
+            if ($recovered || !empty($ids)) $this->clearFileListCache();
             return $files;
         } catch (Throwable $exception) {
             $this->connection->rollback();
@@ -1934,10 +2817,19 @@ class FilePeer
         }
     }
 
+    public function getRevalidationAttempts($id)
+    {
+        $result = $this->connection->query("SELECT revalidation_attempts FROM `file` WHERE id = " . (int) $id);
+        if (!$result) throw new RuntimeException('Không thể kiểm tra số lần quét lại.');
+        $row = $result->fetch_assoc();
+        $result->free();
+        return $row ? (int) $row['revalidation_attempts'] : null;
+    }
+
     public function countPendingRevalidation()
     {
         $result = $this->connection->query(
-            "SELECT COUNT(*) AS total FROM `file` WHERE processing_status = 'pending_revalidation'"
+            "SELECT COUNT(*) AS total FROM `file` WHERE processing_status = 'pending_revalidation' AND COALESCE(da_day_cong, 0) = 0"
         );
         if (!$result) {
             throw new RuntimeException('Không thể đếm hàng đợi quét lại.');
@@ -1947,22 +2839,33 @@ class FilePeer
         return (int) $row['total'];
     }
 
-    public function getRevalidationProgress($date = null, $includeWarningCount = true)
+    public function getRevalidationProgress($date = null, $includeWarningCount = true, $idKhoa = null, $period = 'day')
     {
-        if ($date !== null) list($from, $to) = self::khoaPeriodBounds($date, 'day');
+        if ($date !== null) list($from, $to) = self::khoaPeriodBounds($date, $period);
         $sql = "SELECT
-                    SUM(processing_status = 'pending_revalidation') AS pending,
-                    SUM(processing_status = 'revalidating') AS revalidating,
+                    SUM(processing_status = 'pending_revalidation' AND COALESCE(da_day_cong, 0) = 0) AS pending,
+                    SUM(processing_status = 'revalidating' AND COALESCE(da_day_cong, 0) = 0) AS revalidating,
                     SUM(processing_status = 'processed') AS success,
                     SUM(processing_status = 'failed') AS failed,
                     COUNT(*) AS total
                 FROM `file`";
-        if ($date !== null) $sql .= " WHERE update_at >= ? AND update_at < ?";
+        $conditions = array();
+        $params = array();
+        if ($date !== null) {
+            $conditions[] = 'update_at >= ? AND update_at < ?';
+            $params = array($from, $to);
+        }
+        if ($idKhoa !== null) {
+            $conditions[] = 'id_khoa = ?';
+            $params[] = $idKhoa;
+        }
+        $where = $conditions ? ' WHERE ' . implode(' AND ', $conditions) : '';
+        $sql .= $where;
         $statement = $this->connection->prepare($sql);
         if (!$statement) {
             throw new RuntimeException('Không thể chuẩn bị đọc tiến độ quét lại.');
         }
-        if ($date !== null) $statement->bind_param('ss', $from, $to);
+        if ($params) $statement->bind_param(str_repeat('s', count($params)), ...$params);
         $statement->execute();
         $result = $statement->get_result();
         if (!$result) {
@@ -1978,10 +2881,10 @@ class FilePeer
             // validation_result is an array of XML results; warning_count is stored per item.
             // This scan can be expensive, so realtime queue polling explicitly skips it.
             $warningSql = 'SELECT validation_result FROM `file`';
-            if ($date !== null) $warningSql .= ' WHERE update_at >= ? AND update_at < ?';
+            $warningSql .= $where;
             $warningStatement = $this->connection->prepare($warningSql);
             if ($warningStatement) {
-                if ($date !== null) $warningStatement->bind_param('ss', $from, $to);
+                if ($params) $warningStatement->bind_param(str_repeat('s', count($params)), ...$params);
                 if ($warningStatement->execute()) {
                     $warningResult = $warningStatement->get_result();
                     while ($warningRow = $warningResult->fetch_assoc()) {
@@ -2015,7 +2918,7 @@ class FilePeer
         $result = $this->connection->query(
             "SELECT id, ten, ma_lk, file_path, processing_status
              FROM `file`
-             WHERE processing_status = 'pending_revalidation'
+             WHERE processing_status = 'pending_revalidation' AND COALESCE(da_day_cong, 0) = 0
              ORDER BY update_at ASC, id ASC
              LIMIT " . $limit
         );
@@ -2047,6 +2950,7 @@ class FilePeer
         $deleted = $statement->affected_rows > 0;
         $statement->close();
 
+        if ($deleted) $this->clearFileListCache();
         return $deleted;
     }
 
@@ -2062,17 +2966,29 @@ class FilePeer
         $idList = implode(',', $ids);
         $this->connection->begin_transaction();
         try {
-            $result = $this->connection->query(
+            $username = trim((string) ($username ?? ($_SESSION['sUserName'] ?? '')));
+            $khoa = $this->getCurrentUserKhoa($username);
+            $params = $khoa === null ? array() : array($khoa);
+            $statement = $this->listStatement(
                 'SELECT f.id, f.ten, f.ma_lk AS ma_lk, f.file_path, kp.ten AS khoa_name
                  FROM `file` f
                  LEFT JOIN `khoa_phong` kp ON kp.ma = f.id_khoa
-                 WHERE f.id IN (' . $idList . ') AND f.da_day_cong = 0
-                 FOR UPDATE'
+                 WHERE f.id IN (' . $idList . ') AND f.da_day_cong = 0'
+                 . ($khoa === null ? '' : ' AND f.id_khoa = ?') . ' FOR UPDATE',
+                $params
             );
-            if ($result === false) throw new RuntimeException('Không thể đọc các file cần xóa.');
             $files = array();
-            while ($row = $result->fetch_assoc()) $files[] = $row;
-            $result->free();
+            try {
+                $result = $statement->get_result();
+                if ($result === false) throw new RuntimeException('Không thể đọc các file cần xóa.');
+                while ($row = $result->fetch_assoc()) $files[] = $row;
+                $result->free();
+            } finally {
+                $statement->close();
+            }
+            if (count($files) !== count($ids)) {
+                throw new RuntimeException('Danh sách hồ sơ cần xóa đã thay đổi hoặc có hồ sơ không được phép xóa.');
+            }
 
             foreach ($files as $file) {
                 $fileId = (int) $file['id'];
@@ -2089,16 +3005,17 @@ class FilePeer
                 );
             }
 
-            if (!empty($files)) {
-                $deleteIds = implode(',', array_map(function ($file) {
-                    return (int) $file['id'];
-                }, $files));
-                if (!$this->connection->query('DELETE FROM `file` WHERE id IN (' . $deleteIds . ')')) {
-                    throw new RuntimeException('Không thể xóa các file đã chọn.');
-                }
-                if ($this->connection->affected_rows !== count($files)) {
+            $statement = $this->listStatement(
+                'DELETE FROM `file` WHERE id IN (' . $idList . ') AND da_day_cong = 0'
+                . ($khoa === null ? '' : ' AND id_khoa = ?'),
+                $params
+            );
+            try {
+                if ($statement->affected_rows !== count($files)) {
                     throw new RuntimeException('Số lượng file đã xóa không khớp.');
                 }
+            } finally {
+                $statement->close();
             }
             $this->connection->commit();
         } catch (Throwable $exception) {

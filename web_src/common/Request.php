@@ -80,9 +80,9 @@ class Request
 
 	function checkRoleUser($role, $quyen)
 	{
-		if ($quyen == "")
+		if (!is_array($quyen))
 			return false;
-		return in_array($role, $quyen);
+		return in_array(strtolower($role), array_map('strtolower', $quyen), true);
 	}
 
 	function checkRole($role)
@@ -91,7 +91,7 @@ class Request
 			return false;
 		if ($_SESSION["AdminType"] == 1)
 			return true;
-		return in_array($role, $_SESSION["quyen"]);
+		return $this->checkRoleUser($role, $_SESSION["quyen"]);
 	}
 
 	function checkRoles($class, $method, $strRole)
@@ -103,13 +103,16 @@ class Request
 		if ($_SESSION["quyen"] == null)
 			return false;
 
-		$listRole = explode(",", $strRole);
-		if (!in_array($class, $listRole) && !in_array($method, $listRole))
+		// PHP resolves class and method names without regard to case.
+		$class = strtolower($class);
+		$method = strtolower($method);
+		$listRole = explode(",", strtolower($strRole));
+		if (!in_array($class, $listRole, true) && !in_array($method, $listRole, true))
 			return true;
 
 		if (!$this->checkRole($class))
 			return false;
-		if ($this->checkRole($class) && !in_array($method, $listRole))
+		if (!in_array($method, $listRole, true))
 			return true;
 
 		$role = $class . "." . $method;
@@ -122,12 +125,8 @@ class Request
 	function checkMethodPrivate($method, $strRole)
 	{
 
-		$listRole = explode(",", $strRole);
-		if (in_array($method, $listRole))
-			return true;
-
-
-		return false;
+		$listRole = explode(",", strtolower($strRole));
+		return in_array(strtolower($method), $listRole, true);
 	}
 
 	function getHiddenRole($listRole)

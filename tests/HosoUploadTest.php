@@ -82,4 +82,39 @@ try {
     @unlink($samplePath);
 }
 
-echo "PASS HosoUploadTest (CSRF, phân quyền khoa, tệp và kích thước)\n";
+$receiptRoot = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'hoso_receipt_' . bin2hex(random_bytes(8));
+$receipts = new UploadReceiptService($receiptRoot);
+try {
+    $storage = new ReflectionProperty('hosoAction', 'storage');
+    $storage->setAccessible(true);
+    $storage->setValue($action, new FileStorageService(null, $receiptRoot));
+    $first = $receipts->begin('sample.xml', 'K01', 'hoso_test');
+    $receipts->update($first, 'processing', 'Processing');
+    $receipts->update($first, 'error', 'Validation error');
+    assertHoso($receipts->current('sample.xml') === null, 'Validation error must be terminal.');
+    $second = $receipts->begin('sample.xml', 'K01', 'hoso_test');
+    assertHoso($first !== $second && $receipts->current('sample.xml') === $second, 'Receipts must distinguish repeated names.');
+    $receipts->update($second, 'passed', 'OK');
+    $third = $receipts->begin('rejected.xml', 'K01', 'hoso_test');
+    $receipts->update($third, 'failed', 'Invalid XML');
+    assertHoso($receipts->current('rejected.xml') === null, 'Rejected import must be terminal.');
+    $_POST = array('csrf_token' => 'correct-token', 'receipts' => json_encode(array($first, $second, $third)));
+    $response = hosoResult($action, 'uploadProgress');
+    assertHoso($response['success'] && $response['results'][0]['status'] === 'error'
+        && $response['results'][0]['message'] === 'Validation error'
+        && $response['results'][1]['status'] === 'passed'
+        && $response['results'][2]['status'] === 'failed'
+        && $response['results'][2]['message'] === 'Invalid XML', 'Incorrect receipt results.');
+    $foreign = $receipts->begin('foreign.xml', 'K01', 'other_user');
+    $_POST['receipts'] = json_encode(array($foreign));
+    assertHoso(!hosoResult($action, 'uploadProgress')['success'], 'Receipt exposed to another user.');
+    $foreignKhoa = $receipts->begin('other.xml', 'K02', 'hoso_test');
+    $_POST['receipts'] = json_encode(array($foreignKhoa));
+    assertHoso(!hosoResult($action, 'uploadProgress')['success'], 'Receipt exposed outside department.');
+} finally {
+    foreach (glob($receiptRoot . '/.upload-results/*') ?: array() as $path) @unlink($path);
+    @rmdir($receiptRoot . '/.upload-results');
+    @rmdir($receiptRoot);
+}
+
+echo "PASS HosoUploadTest (CSRF, phân quyền khoa, tệp, kích thước và kết quả từng file)\n";

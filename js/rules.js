@@ -30,6 +30,12 @@
     function updateRuleTypeHelp() {
         var type = supportedRuleTypes[$('#rule-type').val()];
         var valueInput = $('#rule-value');
+        var hint = type ? type.value_hint || '' : '';
+        var isMultiValue = type && type.code === 'MULTI_VALUE';
+        $('#rule-value-example').toggle(!!(hint && (isMultiValue || hint.trim().charAt(0) === '{')));
+        $('#rule-value-hint').text(hint);
+        $('#rule-error-message').prop('required', !isMultiValue);
+        $('#rule-error-required').toggle(!isMultiValue);
         if (!type) {
             $('#rule-type-description').text('');
             valueInput.prop('required', false).attr('placeholder', '');
@@ -56,6 +62,7 @@
 
     function resetForm() {
         $('#form-rule')[0].reset();
+        updateRuleTypeHelp();
         $('#rule-id').val('');
         $('#rule-active').prop('checked', true);
         $('#rule-message').hide();
@@ -174,6 +181,12 @@
 
     loadRuleTypes();
     $('#rule-type').on('change', updateRuleTypeHelp);
+    $('#rule-value-example').on('click', function () {
+        var type = supportedRuleTypes[$('#rule-type').val()];
+        if (type && type.value_hint && !$('#rule-value').val().trim()) {
+            $('#rule-value').val(type.value_hint).focus();
+        }
+    });
 
     $('#btn-search-rules').on('click', function () {
         table.search($('#rules-search').val().trim()).draw();

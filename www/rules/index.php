@@ -187,11 +187,14 @@
                         <div class="form-group col-md-8">
                             <label for="rule-value">Giá trị rule</label>
                             <textarea id="rule-value" name="rule_value" class="form-control" rows="4" placeholder="Ví dụ: 15 hoặc /^\\d{8}$/"></textarea>
+                            <small id="rule-value-hint" class="form-text text-muted" style="overflow-wrap:anywhere"></small>
+                            <button type="button" id="rule-value-example" class="btn btn-sm btn-outline-secondary mt-1" style="display:none">Dùng mẫu cấu hình khi ô trống</button>
                         </div>
                     </div>
                     <div class="form-group">
-                        <label for="rule-error-message">Thông báo lỗi <span class="text-danger">*</span></label>
+                        <label for="rule-error-message">Thông báo lỗi <span id="rule-error-required" class="text-danger">*</span></label>
                         <textarea id="rule-error-message" name="error_message" class="form-control" rows="3" required></textarea>
+                        <small class="form-text text-muted">Dùng {value}, {TEN_TRUONG_XML} hoặc biến khai báo trong message_fields. MULTI_VALUE chỉ cấu hình tách giá trị, không sinh lỗi.</small>
                         <label for="rule-huongxuly">Hướng xử lý</label>
                         <textarea id="rule-huongxuly" name="huongxuly" class="form-control" rows="3"></textarea>
                         <label for="rule-severity">Mức độ</label>

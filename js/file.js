@@ -8,8 +8,12 @@
     var baseUrl = $('#ULocal').val();
     var downloadBaseUrl = new URL(baseUrl, window.location.href).pathname;
     var csrfToken = $('#xml-file-csrf').val();
+    var canUploadFile = $('#btn-open-upload').length > 0;
+    var canUpdateFile = $('#btn-push-portal').length > 0;
+    var canDeleteFile = $('#btn-delete-selected').length > 0;
     var fileIdsToDelete = [];
     var selectedFileIds = {};
+    var portalPushInProgress = false;
     var decodedFiles = [];
     var currentDecodedContent = null;
     var currentValidationResults = [];
@@ -17,14 +21,22 @@
     var xmlViewMode = 'errors';
     var xmlDisplaySettings = { show_errors: true, show_valid: true };
     var revalidationInProgress = false;
+    var pausedRevalidations = Object.create(null);
+    var revalidateButtonHtml = $('#btn-revalidate-all').html();
     var uploadInProgress = false;
-    var batchUploadProgressActive = false;
+    var queuedUploadFileNames = [];
+    var uploadGeneration = 0;
     var queuedUploadProcessing = 0;
     var queuedUploadProgressTimer = null;
+    var queuedUploadProgressInFlight = false;
+    var fileDataVersion = null;
     var getDataInProgress = false;
     var warningPushFileId = 0;
     var pendingDataReload = false;
-    var fileSearchTerm = '';
+    var fileStatistics = {};
+    var latestFileDraw = 0;
+    var activeFileRequest = null;
+    var pendingPageReset = false;
     var fileSearchTimer = null;
 
     function escapeHtml(value) {
@@ -38,12 +50,21 @@
         return (value / 1048576).toFixed(1) + ' MB';
     }
 
-    function showUploadMessage(message, success) {
-        $('#upload-message')
-            .removeClass('alert-success alert-danger')
-            .addClass(success ? 'alert-success' : 'alert-danger')
-            .text(message)
-            .show();
+    function canPushFile(row, allowWarnings) {
+        return canUpdateFile && !row.da_day_cong && row.status === 'processed'
+            && Number(row.error_count) === 0 && (allowWarnings || Number(row.warning_count) === 0);
+    }
+
+    function selectionType(row) {
+        if (row.da_day_cong) return null;
+        if (canPushFile(row, false)) return 'push';
+        return canDeleteFile ? 'delete' : null;
+    }
+
+    function selectedPushIds() {
+        return Object.keys(selectedFileIds).filter(function (id) {
+            return selectedFileIds[id] === 'push';
+        }).map(Number);
     }
 
     function updateSelectionControls() {
@@ -51,8 +72,8 @@
         $('#btn-delete-selected').prop('disabled', count === 0).text(
             count ? 'Xóa đã chọn (' + count + ')' : 'Xóa đã chọn'
         );
-        $('#btn-push-portal').prop('disabled', count === 0);
-        var pageCheckboxes = $('#datatable-file .file-select');
+        $('#btn-push-portal').prop('disabled', portalPushInProgress || selectedPushIds().length === 0);
+        var pageCheckboxes = $('#datatable-file .file-select:enabled');
         var checkedOnPage = pageCheckboxes.filter(':checked').length;
         $('#select-all-files')
             .prop('checked', pageCheckboxes.length > 0 && checkedOnPage === pageCheckboxes.length)
@@ -211,6 +232,7 @@
                     hosoIndex: hoSoIndex,
                     fileIndex: fileIndex,
                     content: file.NOIDUNGFILE,
+                    allErrors: validationResult ? (validationResult.errors || []) : [],
                     errors: errors,
                     validFields: validFields
                 });
@@ -563,7 +585,7 @@
             xmlRows.push('<row r="' + rowNumber + '">' + headers.map(function (header, columnIndex) {
                 var value = record.data[header];
                 if (value !== null && typeof value === 'object') value = JSON.stringify(value);
-                return cellXml(columnIndex, rowNumber, value, record.styles[header] || 0, header, false);
+                return cellXml(columnIndex, rowNumber, value, (record.styles || {})[header] || 0, header, false);
             }).join('') + '</row>');
         });
         var lastColumn = excelColumnName(headers.length - 1);
@@ -667,25 +689,27 @@
 
     // Xuất báo cáo tổng hợp: mỗi loại lỗi được đặt trên một sheet riêng.
     function exportErrorReportSheets(rows, fileSummaries, filename) {
-        var evaluation = { total: 0, fixed: 0, unfixed: 0, retry: 0 };
+        var evaluation = { total: 0, fixed: 0, unfixed: 0, retry: 0, unknown: 0 };
         (fileSummaries || []).forEach(function (file) {
             evaluation.total++;
             var status = String(file.correction_status || (Number(file.error_count || 0) > 0 ? 'CHUA_SUA' : 'KHONG_LOI'));
             if (status === 'DA_SUA') evaluation.fixed++;
             if (status === 'CHUA_SUA') evaluation.unfixed++;
             if (status === 'SUA_CHUA_DAT') evaluation.retry++;
+            if (status === 'CHUA_XAC_DINH') evaluation.unknown++;
         });
         var evaluatedTotal = evaluation.fixed + evaluation.unfixed + evaluation.retry;
-        var completionRate = evaluatedTotal ? (evaluation.fixed * 100 / evaluatedTotal).toFixed(1) + '%' : '100%';
+        var completionRate = evaluation.unknown ? 'Chưa đủ dữ liệu' : (evaluatedTotal ? (evaluation.fixed * 100 / evaluatedTotal).toFixed(1) + '%' : '100%');
         var evaluationRows = [
             { data: { 'CHỈ TIÊU': 'TỔNG FILE', 'GIÁ TRỊ': evaluation.total }, styles: {} },
             { data: { 'CHỈ TIÊU': 'ĐÃ SỬA', 'GIÁ TRỊ': evaluation.fixed }, styles: { 'GIÁ TRỊ': 4 } },
             { data: { 'CHỈ TIÊU': 'CHƯA SỬA', 'GIÁ TRỊ': evaluation.unfixed }, styles: { 'GIÁ TRỊ': evaluation.unfixed ? 2 : 4 } },
             { data: { 'CHỈ TIÊU': 'SỬA CHƯA ĐẠT', 'GIÁ TRỊ': evaluation.retry }, styles: { 'GIÁ TRỊ': evaluation.retry ? 2 : 4 } },
+            { data: { 'CHỈ TIÊU': 'CHƯA XÁC ĐỊNH', 'GIÁ TRỊ': evaluation.unknown }, styles: { 'GIÁ TRỊ': evaluation.unknown ? 2 : 4 } },
             { data: { 'CHỈ TIÊU': 'TỶ LỆ HOÀN THÀNH', 'GIÁ TRỊ': completionRate }, styles: {} },
             { data: { 'CHỈ TIÊU': 'KẾT LUẬN', 'GIÁ TRỊ': (evaluation.unfixed + evaluation.retry)
                 ? 'CÒN ' + (evaluation.unfixed + evaluation.retry) + ' FILE CẦN SỬA'
-                : 'ĐÃ HOÀN TẤT' }, styles: { 'GIÁ TRỊ': (evaluation.unfixed + evaluation.retry) ? 2 : 4 } }
+                : (evaluation.unknown ? 'CHƯA ĐỦ DỮ LIỆU' : 'ĐÃ HOÀN TẤT') }, styles: { 'GIÁ TRỊ': (evaluation.unfixed + evaluation.retry + evaluation.unknown) ? 2 : 4 } }
         ];
         var grouped = {}, order = [];
         (rows || []).forEach(function (row, index) {
@@ -727,7 +751,7 @@
                 STT: index + 1, 'MÃ BN': file.ma_bn, 'MÃ THẺ BHYT': file.ma_the_bhyt,
                 'ĐIỀU TRỊ TỪ': file.ngay_vao, 'ĐIỀU TRỊ ĐẾN': file.ngay_ra,
                 'SỐ LƯỢNG LỖI': file.count, 'TÊN TRƯỜNG': file.error_fields || '', 'SỐ TIỀN': file.total_amount,
-                'TRẠNG THÁI SỬA': ({ CHUA_SUA: 'CHƯA SỬA', SUA_CHUA_DAT: 'SỬA CHƯA ĐẠT', DA_SUA: 'ĐÃ SỬA', KHONG_LOI: 'KHÔNG LỖI' }[file.correction_status] || (file.count > 0 ? 'CHƯA SỬA' : 'KHÔNG LỖI')),
+                'TRẠNG THÁI SỬA': ({ CHUA_SUA: 'CHƯA SỬA', SUA_CHUA_DAT: 'SỬA CHƯA ĐẠT', DA_SUA: 'ĐÃ SỬA', KHONG_LOI: 'KHÔNG LỖI', CHUA_XAC_DINH: 'CHƯA XÁC ĐỊNH' }[file.correction_status] || (file.count > 0 ? 'CHƯA SỬA' : 'KHÔNG LỖI')),
                 'MÃ LIÊN KẾT': file.ma_lk
             }, styles: file.count > 0 ? { 'SỐ LƯỢNG LỖI': 2 } : {} };
         });
@@ -741,6 +765,10 @@
             return $.Deferred().reject('Không có dữ liệu để xuất.').promise();
         }
 
+        return exportWorkbookSheets(sheets, filename);
+    }
+
+    function exportWorkbookSheets(sheets, filename) {
         var zip = new JSZip(), contentTypes = [], workbookSheets = [], relationships = [], usedSheetNames = {};
         sheets.forEach(function (sheet, index) {
             var number = index + 1;
@@ -971,7 +999,7 @@
                             .attr({
                                 'data-file-index': item.fileIndex,
                                 'data-error-path': error.path || ''
-                            })
+                            }).data('focus-error', error)
                     ),
                     $('<td>').text(error.value == null ? '' : error.value),
                     $('<td>').text(item.xml),
@@ -983,52 +1011,115 @@
         container.append('<h4><i class="fa fa-bar-chart"></i> Thống kê các lỗi (' + errors.length + ')</h4>').append(table);
     }
 
-    $('#decoded-error-statistics').on('click', '.error-field-link', function () {
-        var fileIndex = Number($(this).attr('data-file-index'));
-        var errorPath = String($(this).attr('data-error-path') || '');
-        $('#decoded-file-select').val(fileIndex).trigger('change');
-        xmlViewMode = 'table';
-        applyXmlViewMode();
-        var cell = $('#decoded-table-view [data-field-path]').filter(function () {
-            return String($(this).attr('data-field-path') || '') === errorPath;
+    function normalizeDecodedPath(path) {
+        return String(path || '').trim().replace(/\.(\d+)(?=\.|$)/g, '[$1]')
+            .replace(/^\[(\d+)\]/, '$1');
+    }
+
+    function findDecodedFocusCell(container, error) {
+        var path = normalizeDecodedPath(error.path);
+        var field = String(error.field_name || path.split('.').pop() || '');
+        var cells = container.find('td[data-field-path]');
+        var exact = cells.filter(function () {
+            return path && normalizeDecodedPath($(this).attr('data-field-path')) === path;
         });
-        if (cell.length) {
-            cell.addClass('table-cell-error-focus');
-            cell[0].scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-            setTimeout(function () { cell.removeClass('table-cell-error-focus'); }, 2500);
+        if (exact.length === 1) return exact;
+        if (path && path !== field) return $();
+        cells = cells.filter(function () { return $(this).attr('data-field-name') === field; });
+        var keyField = error.key_field || error.source_field;
+        var keyValue = error.key_field ? error.key_value : error.source_value;
+        if (keyField && keyValue != null) {
+            cells = cells.filter(function () {
+                return $(this).closest('tr').children('td').filter(function () {
+                    return $(this).attr('data-field-name') === keyField &&
+                        String($(this).attr('data-field-value') || '') === String(keyValue);
+                }).length > 0;
+            });
         }
+        return cells.length === 1 ? cells : $();
+    }
+
+    function focusDecodedError(fileIndex, targets) {
+        if (!decodedFiles[fileIndex]) return;
+        var modal = $('#modal-view-xml');
+        modal.off('shown.bs.modal.decodedFocus');
+        xmlViewMode = 'table';
+        $('#decoded-file-select').val(fileIndex).trigger('change');
+        applyXmlViewMode();
+        var container = $('#decoded-table-view');
+        var cell = $();
+        targets.some(function (target) {
+            cell = findDecodedFocusCell(container, target);
+            return cell.length > 0;
+        });
+        if (!cell.length) {
+            $('<div role="status" class="alert alert-warning">')
+                .text('Kh\u00f4ng x\u00e1c \u0111\u1ecbnh \u0111\u01b0\u1ee3c v\u1ecb tr\u00ed tr\u01b0\u1eddng l\u1ed7i trong b\u1ea3ng XML.').prependTo(container);
+            return;
+        }
+        cell.addClass('table-cell-error-focus').attr('tabindex', '-1');
+        function scrollToCell() {
+            window.requestAnimationFrame(function () {
+                if (!cell[0].isConnected || xmlViewMode !== 'table' || !container.is(':visible')) return;
+                var viewport = container[0];
+                var bounds = viewport.getBoundingClientRect();
+                var rect = cell[0].getBoundingClientRect();
+                var frozenWidth = 0;
+                cell.closest('tr').children('td').each(function () {
+                    var style = window.getComputedStyle(this);
+                    if (style.position === 'sticky' && style.left !== 'auto') {
+                        frozenWidth = Math.max(frozenWidth, parseFloat(style.left) + this.offsetWidth);
+                    }
+                });
+                var headerHeight = container.find('thead').outerHeight() || 0;
+                var targetLeft = viewport.scrollLeft;
+                if (window.getComputedStyle(cell[0]).position !== 'sticky') {
+                    var availableWidth = Math.max(0, viewport.clientWidth - frozenWidth);
+                    targetLeft += rect.left - bounds.left - frozenWidth -
+                        Math.max(0, (availableWidth - rect.width) / 2);
+                }
+                var targetTop = viewport.scrollTop + rect.top - bounds.top - headerHeight -
+                    Math.max(0, (viewport.clientHeight - headerHeight - rect.height) / 2);
+                cell[0].focus({ preventScroll: true });
+                viewport.scrollTo({
+                    left: targetLeft,
+                    top: targetTop,
+                    behavior: 'smooth'
+                });
+            });
+        }
+        modal.one('shown.bs.modal.decodedFocus', scrollToCell);
+        scrollToCell();
+    }
+
+    $('#decoded-error-statistics').on('click', '.error-field-link', function () {
+        focusDecodedError(Number($(this).attr('data-file-index')), [$(this).data('focus-error') || {
+            path: $(this).attr('data-error-path'), field_name: $(this).text()
+        }]);
     });
 
     function focusDecodedFieldTarget(target) {
         var value = String(target || '').trim();
         var separatorIndex = value.indexOf('.');
         if (separatorIndex <= 0 || separatorIndex >= value.length - 1) return;
-
         var fileType = value.substring(0, separatorIndex).toUpperCase();
         var fieldName = value.substring(separatorIndex + 1);
-        var fileIndex = -1;
-        (decodedFiles || []).some(function (file, index) {
-            if (String(file.type || '').toUpperCase() !== fileType) return false;
-            fileIndex = index;
-            return true;
+        var candidates = [];
+        (decodedFiles || []).forEach(function (file, index) {
+            if (String(file.type || '').toUpperCase() !== fileType) return;
+            var errors = (file.allErrors || file.errors || []).filter(function (error) {
+                return error.field_name === fieldName;
+            });
+            if (errors.length) candidates.push({ index: index, errors: errors });
         });
-        if (fileIndex < 0) return;
-
-        xmlViewMode = 'table';
-        $('#decoded-file-select').val(fileIndex).trigger('change');
-        applyXmlViewMode();
-
-        var cells = $('#decoded-table-view [data-field-path]').filter(function () {
-            var path = String($(this).attr('data-field-path') || '');
-            return path === fieldName || path.slice(-(fieldName.length + 1)) === '.' + fieldName;
+        if (candidates.length) {
+            focusDecodedError(candidates[0].index, candidates[0].errors);
+            return;
+        }
+        var fileIndex = decodedFiles.findIndex(function (file) {
+            return String(file.type || '').toUpperCase() === fileType;
         });
-        if (!cells.length) return;
-
-        var cell = cells.filter('.table-cell-error, .table-cell-warning').first();
-        if (!cell.length) cell = cells.first();
-        cell.addClass('table-cell-error-focus');
-        cell[0].scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-        setTimeout(function () { cell.removeClass('table-cell-error-focus'); }, 2500);
+        if (fileIndex >= 0) focusDecodedError(fileIndex, [{ field_name: fieldName }]);
     }
 
     function xmlElementName(name) {
@@ -1173,15 +1264,75 @@
         });
     }
 
+    function collectDecodedTableHeaders(records, errors) {
+        var headers = [];
+        var known = Object.create(null);
+        var recordPaths = Object.create(null);
+        records.forEach(function (record) {
+            recordPaths[normalizeDecodedPath(record.path)] = true;
+            Object.keys(record.data).forEach(function (key) {
+                if (!known[key] && (record.data[key] === null || typeof record.data[key] !== 'object')) {
+                    known[key] = true;
+                    headers.push(key);
+                }
+            });
+        });
+        // A required XML field can be absent from every record in the file.
+        // Render its empty cell so the validation error has a visible target.
+        (errors || []).forEach(function (error) {
+            var path = normalizeDecodedPath(error.path);
+            var separator = path.lastIndexOf('.');
+            var parent = separator < 0 ? '' : path.substring(0, separator);
+            var field = path.substring(separator + 1) || error.field_name;
+            if (field && field === error.field_name && (recordPaths[parent] ||
+                (!parent && (records.length === 1 || error.source_field || error.key_field))) && !known[field]) {
+                known[field] = true;
+                headers.push(field);
+            }
+        });
+        return headers;
+    }
+
+    function collectDecodedTableRecords(selected) {
+        var content = selected.content || {};
+        var records = collectExcelRecords(content, []);
+        var known = Object.create(null);
+        var required = Object.create(null);
+        records.forEach(function (record) { known[normalizeDecodedPath(record.path)] = true; });
+        (selected.allErrors || selected.errors || []).forEach(function (error) {
+            var path = normalizeDecodedPath(error.path);
+            var separator = path.lastIndexOf('.');
+            if (separator >= 0) required[path.substring(0, separator)] = true;
+        });
+        var includeScalarRecords = !records.length;
+        function visit(data, path) {
+            if (!data || typeof data !== 'object') return;
+            var normalized = normalizeDecodedPath(path);
+            var scalarRecord = !Array.isArray(data) && Object.keys(data).some(function (key) {
+                return data[key] === null || typeof data[key] !== 'object';
+            });
+            if (!known[normalized] && !Array.isArray(data) &&
+                (required[normalized] || (includeScalarRecords && scalarRecord))) {
+                records.push({ data: data, path: path });
+                known[normalized] = true;
+            }
+            Object.keys(data).forEach(function (key) {
+                var childPath = Array.isArray(data) ? path + '[' + key + ']' : (path ? path + '.' + key : key);
+                visit(data[key], childPath);
+            });
+        }
+        visit(content, '');
+        return records;
+    }
+
     function renderDecodedTable(selected) {
-        var records = collectExcelRecords(selected.content || {}, []);
+        var records = collectDecodedTableRecords(selected);
         var container = $('#decoded-table-view').empty();
         if (!records.length) {
             container.text('Không có dữ liệu dạng bảng.');
             return;
         }
-        var headers = [];
-        var known = {};
+        var headers = collectDecodedTableHeaders(records, selected.allErrors || selected.errors);
         var selectedType = String(selected.type || '').toUpperCase();
         var xml3ServiceTargets = {};
 
@@ -1199,18 +1350,10 @@
                 });
             });
         }
-        records.forEach(function (record) {
-            Object.keys(record.data).forEach(function (key) {
-                if (!known[key] && (record.data[key] === null || typeof record.data[key] !== 'object')) {
-                    known[key] = true;
-                    headers.push(key);
-                }
-            });
-        });
         if (selectedType === 'XML2') {
             var priorityHeaders = ['STT', 'TEN_THUOC' ,'MA_THUOC'];
             headers = priorityHeaders.filter(function (header) {
-                return known[header];
+                return headers.indexOf(header) !== -1;
             }).concat(headers.filter(function (header) {
                 return priorityHeaders.indexOf(header) === -1;
             }));
@@ -1218,7 +1361,7 @@
         if (selectedType === 'XML3') {
             var xml3PriorityHeaders = ['STT', 'TEN_DICH_VU'];
             headers = xml3PriorityHeaders.filter(function (header) {
-                return known[header];
+                return headers.indexOf(header) !== -1;
             }).concat(headers.filter(function (header) {
                 return xml3PriorityHeaders.indexOf(header) === -1;
             }));
@@ -1284,9 +1427,13 @@
                     if (header === 'TEN_DICH_VU') cell.addClass('xml3-frozen-ten-dich-vu');
                 }
                 var fieldPath = record.path ? record.path + '.' + header : header;
-                cell.attr('data-field-path', fieldPath);
+                cell.attr({
+                    'data-field-path': fieldPath,
+                    'data-field-name': header,
+                    'data-field-value': value == null ? '' : String(value)
+                });
                 (selected.errors || []).some(function (error) {
-                    if (String(error.path || '') !== fieldPath) return false;
+                    if (normalizeDecodedPath(error.path) !== normalizeDecodedPath(fieldPath)) return false;
                     var warning = error.severity === 'warning';
                     cell.addClass(warning ? 'table-cell-warning' : 'table-cell-error');
                     if (!warning) rowSeverity = 'error';
@@ -1342,17 +1489,7 @@
         var targetFieldPath = String($(this).attr('data-target-field-path') || '');
         if (!decodedFiles[targetFileIndex] || !targetFieldPath) return;
 
-        xmlViewMode = 'table';
-        $('#decoded-file-select').val(targetFileIndex).trigger('change');
-
-        var targetCell = $('#decoded-table-view [data-field-path]').filter(function () {
-            return String($(this).attr('data-field-path') || '') === targetFieldPath;
-        }).first();
-        if (!targetCell.length) return;
-
-        targetCell.addClass('table-cell-error-focus');
-        targetCell[0].scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-        window.setTimeout(function () { targetCell.removeClass('table-cell-error-focus'); }, 2500);
+        focusDecodedError(targetFileIndex, [{ path: targetFieldPath }]);
     });
 
     function applyXmlViewMode() {
@@ -1440,11 +1577,6 @@
     // Danh sách file, thống kê và bộ lọc theo ngày
     // ------------------------------------------------------------------
 
-    function localDateKey(date) {
-        function twoDigits(value) { return value < 10 ? '0' + value : String(value); }
-        return date.getFullYear() + '-' + twoDigits(date.getMonth() + 1) + '-' + twoDigits(date.getDate());
-    }
-
     function formatTreatmentDate(value) {
         var digits = String(value == null ? '' : value).replace(/\D/g, '');
         if (digits.length < 8) return value || '';
@@ -1453,75 +1585,84 @@
         return result;
     }
 
-    function normalizeFileSearchText(value) {
-        var text = String(value == null ? '' : value).toLowerCase();
-        if (typeof text.normalize === 'function') {
-            text = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    function updateFileStatistics() {
+        var monthly = selectedFilePeriod() === 'month';
+        var paused = !monthly && pausedRevalidations[selectedFileDate()];
+        var revalidateButton = $('#btn-revalidate-all');
+        revalidateButton.prop('disabled', monthly || revalidationInProgress || (!paused && fileStatistics.deletable !== undefined && Number(fileStatistics.deletable) === 0));
+        revalidateButton.attr('title', monthly ? 'Chọn chế độ Ngày để quét lại hồ sơ' : '');
+        $('#file-stat-title').text(monthly ? 'Thống kê theo tháng' : 'Thống kê theo ngày');
+        if (!revalidationInProgress) {
+            revalidateButton.html(paused ? '<i class="fa fa-refresh"></i> Tiếp tục theo dõi quét lại' : revalidateButtonHtml);
         }
-        return text.replace(/đ/g, 'd');
+        var total = (Number(fileStatistics.total) || 0) + queuedUploadProcessing;
+        var processing = (Number(fileStatistics.processing) || 0) + queuedUploadProcessing;
+        $('#file-stat-total').text(total);
+        $('#file-stat-success').text(Number(fileStatistics.success) || 0);
+        $('#file-stat-failed').text(Number(fileStatistics.failed) || 0);
+        $('#file-stat-warning').text(Number(fileStatistics.warnings) || 0);
+        $('#file-stat-processing').text(processing);
+        $('.file-stat-processing > .fa').toggleClass('file-stat-spin', processing > 0);
     }
-
-    function updateFileStatistics(rows) {
-        var statistics = { total: 0, success: 0, failed: 0, processing: 0, warnings: 0 };
-        var dateInput = $('#file-stat-date');
-        var selectedDate = selectedFileDate();
-        if (!selectedDate) {
-            selectedDate = localDateKey(new Date());
-            dateInput.val(selectedDate.split('-').reverse().join('/'));
+    function scheduleQueuedUploadProgress(delay) {
+        window.clearTimeout(queuedUploadProgressTimer);
+        if (!document.hidden && !uploadInProgress
+            && (!revalidationInProgress || queuedUploadFileNames.length > 0)) {
+            queuedUploadProgressTimer = window.setTimeout(refreshQueuedUploadProgress, delay);
         }
-        $.each(rows || [], function (_, row) {
-            var modified = new Date(Number(row.timestamp) * 1000);
-            if (localDateKey(modified) !== selectedDate) return;
-            statistics.total++;
-            statistics.warnings += Number(row.warning_count) || 0;
-            var status = String(row.status || row.processing_status || '').toLowerCase();
-            if (status === 'failed') statistics.failed++;
-            else if (status === 'pending_revalidation' || status === 'revalidating' || status === 'processing') statistics.processing++;
-            else statistics.success++;
-        });
-        statistics.total += queuedUploadProcessing;
-        statistics.processing += queuedUploadProcessing;
-        $('#file-stat-total').text(statistics.total);
-        $('#file-stat-success').text(statistics.success);
-        $('#file-stat-failed').text(statistics.failed);
-        $('#file-stat-warning').text(statistics.warnings);
-        $('#file-stat-processing').text(statistics.processing);
-        $('.file-stat-processing > .fa').toggleClass('file-stat-spin', statistics.processing > 0);
     }
 
     function refreshQueuedUploadProgress() {
         window.clearTimeout(queuedUploadProgressTimer);
-        // Chỉ polling tiến độ upload khi bảng danh sách File thực sự có mặt.
-        if (!document.getElementById('datatable-file')) return;
-        if (batchUploadProgressActive || uploadInProgress) {
-            queuedUploadProgressTimer = window.setTimeout(refreshQueuedUploadProgress, 1000);
-            return;
-        }
-        $.ajax({
-            url: baseUrl + 'file/uploadProgress/',
-            type: 'POST',
-            dataType: 'json',
-            data: { date: selectedFileDate() }
-        }).done(function (response) {
-            if (!response.success) {
-                queuedUploadProgressTimer = window.setTimeout(refreshQueuedUploadProgress, 2000);
-                return;
-            }
-            queuedUploadProcessing = Number(response.remaining) || 0;
-            updateFileStatistics(table.rows().data().toArray());
-            // The watcher updates the database independently from this page.
-            // Reload after the progress request has fully completed so newly
-            // processed/failed rows appear while the queue is still running.
-            window.setTimeout(function () { requestFileData(false); }, 0);
-            if (queuedUploadProcessing > 0) {
-                queuedUploadProgressTimer = window.setTimeout(refreshQueuedUploadProgress, 1000);
+        if (!document.getElementById('datatable-file') || document.hidden || uploadInProgress
+            || queuedUploadProgressInFlight || (revalidationInProgress && !queuedUploadFileNames.length)) return;
+
+        var date = selectedFileFilterDate();
+        var period = selectedFilePeriod();
+        var generation = uploadGeneration;
+        var names = queuedUploadFileNames.slice();
+        var batch = names.length > 0;
+        var request = { date: date, period: period };
+        var nextDelay = 10000;
+        queuedUploadProgressInFlight = true;
+        window.XmlUploadProgress.request(baseUrl + 'file/uploadProgress/', request, names).done(function (response) {
+            if (!response || !response.success || generation !== uploadGeneration || date !== selectedFileFilterDate() || period !== selectedFilePeriod()) return;
+            // Keep the previous snapshot if the server did not return a valid count.
+            if (response.remaining === null || response.remaining === undefined || response.remaining === '') return;
+            var remaining = Number(response.remaining);
+            if (!Number.isSafeInteger(remaining) || remaining < 0 || (batch && remaining > names.length)) return;
+            if (batch && (!response.statistics || ['total', 'success', 'failed'].some(function (key) {
+                var value = response.statistics[key];
+                return value === null || value === undefined || value === '' || !Number.isSafeInteger(Number(value)) || Number(value) < 0;
+            }))) return;
+            queuedUploadProcessing = remaining;
+            if (batch && response.statistics) {
+                var statistics = response.statistics;
+                $('#file-stat-total').text(Number(statistics.total) || 0);
+                $('#file-stat-success').text(Number(statistics.success) || 0);
+                $('#file-stat-failed').text(Number(statistics.failed) || 0);
+                $('#file-stat-processing').text(queuedUploadProcessing);
+                $('.file-stat-processing > .fa').toggleClass('file-stat-spin', queuedUploadProcessing > 0);
             } else {
-                // Keep a light poll alive so work queued by another user is
-                // detected without requiring a page refresh.
-                queuedUploadProgressTimer = window.setTimeout(refreshQueuedUploadProgress, 5000);
+                updateFileStatistics();
             }
-        }).fail(function () {
-            queuedUploadProgressTimer = window.setTimeout(refreshQueuedUploadProgress, 2000);
+            if (batch && queuedUploadProcessing === 0) queuedUploadFileNames = [];
+
+            // Only reload after the server's version changes. Keep the last
+            // displayed version until getData actually returns the new rows.
+            var dataChanged = response.data_version == null || response.data_version !== fileDataVersion;
+            if (dataChanged && !getDataInProgress) {
+                requestFileData();
+            }
+            var processing = Number($('#file-stat-processing').text()) || 0;
+            nextDelay = (batch || processing > 0 || revalidationInProgress || (dataChanged && getDataInProgress))
+                ? 2000 + Math.random() * 1000 : 30000 + Math.random() * 5000;
+        }).always(function () {
+            // Also runs on timeout, network error and invalid JSON. Failed polls
+            // keep the last known statistics and retry using the default delay.
+            queuedUploadProgressInFlight = false;
+            if (generation !== uploadGeneration || date !== selectedFileFilterDate() || period !== selectedFilePeriod()) nextDelay = 0;
+            scheduleQueuedUploadProgress(nextDelay);
         });
     }
 
@@ -1535,43 +1676,30 @@
             today: 'Hôm nay', clear: 'Xóa', format: 'dd/mm/yyyy', titleFormat: 'MM yyyy', weekStart: 1
         };
         $('#file-stat-date').datepicker({ language: 'vi', autoclose: true, todayHighlight: true, format: 'dd/mm/yyyy' });
+        $('#file-stat-month').datepicker({ language: 'vi', autoclose: true, minViewMode: 'months',
+            format: 'mm/yyyy', endDate: currentFileMonthDisplay() });
     }
     function selectedFileDate() {
         var value = String($('#file-stat-date').val() || '');
         var match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value);
         return match ? match[3] + '-' + match[2] + '-' + match[1] : value;
     }
-    $('#file-stat-date').val((function () {
-        var date = new Date();
-        return String(date.getDate()).padStart(2, '0') + '/' + String(date.getMonth() + 1).padStart(2, '0') + '/' + date.getFullYear();
-    })());
-    $.fn.dataTable.ext.search.push(function (settings, data, dataIndex) {
-        if (!settings.nTable || settings.nTable.id !== 'datatable-file') return true;
-        if (!fileSearchTerm) return true;
-
-        var row = settings.aoData[dataIndex] ? settings.aoData[dataIndex]._aData : null;
-        var status = row ? row.status : '';
-        var statusText = status === 'failed' ? 'có lỗi chưa fix failed'
-            : (status === 'processed' ? 'thành công đã fix processed'
-                : 'đang xử lý processing pending revalidation revalidating');
-        var searchableText = (data || []).join(' ');
-        if (row) {
-            searchableText += ' ' + [
-                row.name,
-                row.ma_lk,
-                row.ma_bn,
-                row.ma_the_bhyt,
-                row.ngay_vao,
-                row.ngay_ra,
-                row.error_count,
-                row.total_amount,
-                row.modified,
-                statusText
-            ].join(' ');
-        }
-        return normalizeFileSearchText(searchableText).indexOf(fileSearchTerm) !== -1;
-    });
-
+    function currentFileMonthDisplay() {
+        var today = $('#file-stat-date').attr('data-today');
+        return today.slice(5, 7) + '/' + today.slice(0, 4);
+    }
+    function selectedFileMonth() {
+        var match = /^(\d{2})\/(\d{4})$/.exec($('#file-stat-month').val());
+        if (!match || Number(match[1]) < 1 || Number(match[1]) > 12) return '';
+        var month = match[2] + '-' + match[1];
+        return month <= $('#file-stat-date').attr('data-today').slice(0, 7) ? month : '';
+    }
+    function selectedFilePeriod() {
+        return $('input[name="file-period"]:checked').val() === 'month' ? 'month' : 'day';
+    }
+    function selectedFileFilterDate() {
+        return selectedFilePeriod() === 'month' ? selectedFileMonth() : selectedFileDate();
+    }
     $('#datatable-file thead th').eq(7).text('Tên trường');
     $('#datatable-file thead th').eq(8).text('Số tiền');
     $('#datatable-file thead th').eq(9).text('Thao tác');
@@ -1580,35 +1708,48 @@
             url: baseUrl + 'file/getData/',
             type: 'POST',
             data: function (request) {
-                request.date = selectedFileDate();
+                latestFileDraw = Number(request.draw);
+                request.date = selectedFileFilterDate();
+                request.period = selectedFilePeriod();
                 request.search = $.trim($('#file-search').val());
             },
             dataSrc: function (response) {
                 var rows = response && Array.isArray(response.data) ? response.data : [];
+                if (!response || Number(response.draw) !== latestFileDraw) return rows;
+                fileStatistics = response.statistics || {};
+                fileDataVersion = response.error ? null : (response.data_version || null);
                 rows.forEach(function (row) {
-                    if (row.da_day_cong) {
-                        delete selectedFileIds[String(row.id)];
-                    }
+                    var id = String(row.id);
+                    if (!selectedFileIds[id]) return;
+                    var selection = selectionType(row);
+                    if (selection) selectedFileIds[id] = selection;
+                    else delete selectedFileIds[id];
                 });
                 return rows;
             },
-            beforeSend: function () {
+            beforeSend: function (xhr) {
+                var previous = activeFileRequest;
+                activeFileRequest = xhr;
                 getDataInProgress = true;
+                if (previous && previous.readyState !== 4) previous.abort();
             },
-            complete: function () {
-                getDataInProgress = false;
+            complete: function (xhr) {
+                if (activeFileRequest === xhr) getDataInProgress = false;
             },
             error: function (xhr, textStatus) {
+                if (textStatus !== 'abort') fileDataVersion = null;
                 if (textStatus === 'abort' || revalidationInProgress) return;
                 alert('Không thể tải danh sách file.');
             }
         },
+        serverSide: true,
+        processing: true,
+        searching: false,
         paging: true,
         pageLength: 100,
         lengthMenu: [[50, 100, 250, 500], [50, 100, 250, 500]],
         scrollX: false,
         deferRender: true,
-        orderFixed: [[0, 'asc']],
         order: [],
         responsive: false,
         autoWidth: false,
@@ -1620,14 +1761,20 @@
                 searchable: false,
                 className: 'text-center',
                 width: '3%',
+                visible: canUpdateFile || canDeleteFile,
                 render: function (data, type, row) {
                     if (type === 'sort') return row.da_day_cong ? 1 : 0;
                     if (type !== 'display') return data;
                     if (row.da_day_cong) {
                         return '<span class="text-success" title="Đã đẩy cổng - chỉ được xem"><i class="fa fa-lock"></i></span>';
                     }
+                    var selection = selectionType(row);
+                    var title = selection === 'push' ? '' : (selection === 'delete'
+                        ? 'Chỉ có thể chọn để xóa' : 'Hồ sơ chưa đủ điều kiện đẩy cổng');
                     return '<input type="checkbox" class="file-select" value="' + Number(data) + '"'
-                        + (selectedFileIds[data] ? ' checked' : '') + '>';
+                        + ' data-selection-type="' + (selection || '') + '" title="' + title + '"'
+                        + (selection && selectedFileIds[data] ? ' checked' : '')
+                        + (selection ? '' : ' disabled') + '>';
                 }
             },
             {
@@ -1704,13 +1851,13 @@
                         return viewButton +
                             '<span class="label label-success" style="margin-left:4px">Đã đẩy cổng</span>';
                     }
-                    var pushWarning = Number(row.warning_count) > 0 && Number(row.error_count) === 0 && !row.da_day_cong
+                    var pushWarning = canPushFile(row, true) && Number(row.warning_count) > 0
                         ? '<button type="button" class="btn btn-sm btn-warning btn-file-action btn-push-warning" data-id="' + row.id + '" title="Đẩy cổng hồ sơ cảnh báo" aria-label="Đẩy cổng hồ sơ cảnh báo"><i class="fa fa-send"></i></button>'
                         : '';
-                    return viewButton +
-                        pushWarning +
-                        '<button type="button" class="btn btn-sm btn-danger btn-file-action btn-delete-file" data-id="' + row.id + '" data-name="' + name + '" title="Xóa file" aria-label="Xóa file">' +
-                        '<i class="fa fa-trash"></i></button>';
+                    var deleteButton = canDeleteFile
+                        ? '<button type="button" class="btn btn-sm btn-danger btn-file-action btn-delete-file" data-id="' + row.id + '" data-name="' + name + '" title="Xóa file" aria-label="Xóa file"><i class="fa fa-trash"></i></button>'
+                        : '';
+                    return viewButton + pushWarning + deleteButton;
                 }
             },
         ],
@@ -1722,7 +1869,11 @@
         },
         drawCallback: function () {
             updateSelectionControls();
-            updateFileStatistics(this.api().rows().data().toArray());
+            updateFileStatistics();
+            var info = this.api().page.info();
+            if (info.start > 0 && info.start >= info.recordsDisplay) {
+                window.setTimeout(function () { requestFileData(true, true); }, 0);
+            }
         },
         language: {
             search: 'Tìm kiếm:',
@@ -1734,38 +1885,86 @@
             paginate: { first: 'Đầu', last: 'Cuối', next: 'Sau', previous: 'Trước' }
         }
     });
-    // Đưa bộ chọn số dòng và phân trang ra ngoài vùng cuộn của bảng.
+    // Giữ bộ chọn số dòng ở trên, thông tin và phân trang ở dưới bảng.
+    $('#file-table-length').append($('#datatable-file_wrapper .dataTables_length'));
     $('#file-table-controls').append(
-        $('#datatable-file_wrapper .dataTables_length'),
         $('#datatable-file_wrapper .dataTables_info'),
         $('#datatable-file_wrapper .dataTables_paginate')
     );
 
-    $('#file-stat-date').on('change', function () {
+    var filePage = $('.file-page');
+    var fileMain = filePage.closest('.right_col').addClass('file-main');
+    var filePageTitle = fileMain.children('.page-title');
+    filePageTitle.toggleClass('file-empty-title', !$.trim(filePageTitle.text()));
+    var fileFooter = fileMain.siblings('footer');
+    var fileScroll = filePage.find('.file-table-scroll')[0];
+
+    function fitFileTableToViewport() {
+        if (!fileScroll || !fileMain.length) return;
+        if (!window.matchMedia('(min-width: 768px) and (min-height: 550px)').matches) {
+            fileMain[0].style.removeProperty('--file-main-height');
+            fileScroll.style.height = '';
+            return;
+        }
+        var viewportHeight = document.documentElement.clientHeight;
+        var scrollOffset = window.pageYOffset || 0;
+        var footerHeight = fileFooter.is(':visible') ? fileFooter.outerHeight(true) : 0;
+        var mainTop = fileMain[0].getBoundingClientRect().top + scrollOffset;
+        fileMain[0].style.setProperty('--file-main-height', Math.max(0, viewportHeight - mainTop - footerHeight) + 'px');
+        var rect = fileScroll.getBoundingClientRect();
+        var belowTable = filePage[0].getBoundingClientRect().bottom - rect.bottom
+            + (filePage.outerHeight(true) - filePage.outerHeight())
+            + (parseFloat(fileMain.css('padding-bottom')) || 0) + footerHeight + 8;
+        fileScroll.style.height = Math.max(120, Math.floor(viewportHeight - rect.top - scrollOffset - belowTable)) + 'px';
+    }
+    $(window).on('resize.fileLayout', fitFileTableToViewport);
+    table.on('draw.dt', fitFileTableToViewport);
+    fitFileTableToViewport();
+
+    function reloadFilePeriod() {
         selectedFileIds = {};
         fileIdsToDelete = [];
         $('#select-all-files').prop('checked', false).prop('indeterminate', false);
         updateSelectionControls();
-        requestFileData();
+        fileStatistics = {};
+        queuedUploadProcessing = 0;
+        queuedUploadFileNames = [];
+        uploadGeneration++;
+        updateFileStatistics();
+        requestFileData(true, true);
         refreshQueuedUploadProgress();
+        fitFileTableToViewport();
+    }
+    $('input[name="file-period"]').on('change', function () {
+        var monthly = selectedFilePeriod() === 'month';
+        $('#file-day-filter').toggle(!monthly);
+        $('#file-stat-date').prop('disabled', monthly);
+        $('#file-month-filter').toggle(monthly);
+        $('#file-stat-month').prop('disabled', !monthly);
+        reloadFilePeriod();
+    });
+    $('#file-stat-date, #file-stat-month').on('change', function () {
+        if (this.id === 'file-stat-month' && !selectedFileMonth()) {
+            $(this).val(currentFileMonthDisplay());
+        }
+        reloadFilePeriod();
     });
 
-    // Điều phối refresh để tránh nhiều AJAX cùng lúc hoặc refresh khi modal đang mở.
     function dataReloadIsBlocked() {
-        return getDataInProgress
-            || uploadInProgress
-            || document.hidden
-            || $('.modal.in:visible').length > 0
-            || $.active > 0;
+        return getDataInProgress || uploadInProgress || document.hidden
+            || $('.modal.in:visible').length > 0 || $.active > 0;
     }
 
-    function requestFileData(rememberIfBlocked) {
+    function requestFileData(rememberIfBlocked, resetPage) {
+        if (resetPage) pendingPageReset = true;
         if (dataReloadIsBlocked()) {
             if (rememberIfBlocked !== false) pendingDataReload = true;
             return false;
         }
         pendingDataReload = false;
-        table.ajax.reload(null, false);
+        var reset = pendingPageReset;
+        pendingPageReset = false;
+        table.ajax.reload(null, reset);
         return true;
     }
 
@@ -1776,68 +1975,37 @@
         if (pendingDataReload) requestFileData();
     });
     document.addEventListener('visibilitychange', function () {
-        if (!document.hidden && pendingDataReload) requestFileData();
+        if (document.hidden) {
+            window.clearTimeout(queuedUploadProgressTimer);
+            return;
+        }
+        if (pendingDataReload) requestFileData();
+        refreshQueuedUploadProgress();
     });
 
     function searchFiles() {
-        fileSearchTerm = normalizeFileSearchText($.trim($('#file-search').val()));
-        table.search('');
-        requestFileData();
+        window.clearTimeout(fileSearchTimer);
+        requestFileData(true, true);
     }
-
     $('#btn-search-file').on('click', searchFiles);
 
     $('#file-search').on('input', function () {
         window.clearTimeout(fileSearchTimer);
-        fileSearchTimer = window.setTimeout(searchFiles, 200);
+        fileSearchTimer = window.setTimeout(searchFiles, 450);
     });
 
     window.exportErrorReportSheets = exportErrorReportSheets;
 
     $('#btn-export-file-excel').on('click', function () {
         var button = $(this).prop('disabled', true);
-        function watchProgressSse(total) {
-            button.html('<i class="fa fa-refresh fa-spin"></i> Đang quét realtime...');
-            if (!window.EventSource) { watchProgress(total); return; }
-            var stream = new EventSource(baseUrl + 'file/revalidationStream/?date=' + encodeURIComponent(selectedDate), { withCredentials: true });
-            var realtimeFallback = window.setInterval(function () {
-                requestFileData(false);
-            }, 1000);
-            function closeRealtime() {
-                window.clearInterval(realtimeFallback);
-                stream.close();
-            }
-            stream.addEventListener('progress', function (event) {
-                var data = JSON.parse(event.data || '{}');
-                var progress = data.progress || {};
-                var remaining = Number(progress.remaining) || 0;
-                var currentRows = table.rows().data().toArray();
-                var total = currentRows.length;
-                var failed = currentRows.filter(function (row) { return row.status === 'failed'; }).length;
-                var warnings = currentRows.reduce(function (sum, row) {
-                    return sum + (Number(row.warning_count) || 0);
-                }, 0);
-                var processing = remaining;
-                $('#file-stat-total').text(total);
-                $('#file-stat-failed').text(failed);
-                $('#file-stat-warning').text(warnings);
-                $('#file-stat-processing').text(processing);
-                $('#file-stat-success').text(Math.max(0, total - failed - processing));
-                requestFileData(false);
-                button.html('<i class="fa fa-refresh fa-spin"></i> Đang quét realtime... (' + (total - remaining) + '/' + total + ')');
-                if (remaining <= 0) { closeRealtime(); finish('Đã quét xong ' + total + ' file.'); }
-            });
-            stream.addEventListener('error', function () {
-                closeRealtime();
-                watchProgress(total);
-            });
-        }
+        var exportDate = selectedFileFilterDate();
+        var exportPeriod = selectedFilePeriod();
 
         $.ajax({
             url: baseUrl + 'baocao/getErrorReport/',
             type: 'GET',
             dataType: 'json',
-            data: { date: selectedFileDate() }
+            data: { date: exportDate, period: exportPeriod }
         }).done(function (response) {
             if (!response.success) {
                 alert(response.message || 'Không thể tải dữ liệu báo cáo lỗi.');
@@ -1846,7 +2014,7 @@
 
             exportErrorReportSheets(
                 response.data || [], response.files || [],
-                'danh-sach-loi-' + (selectedFileDate() || 'khong-ro-ngay') + '.xlsx'
+                'danh-sach-loi-' + (exportDate || 'khong-ro-ngay') + '.xlsx'
             ).fail(function (message) { alert(message || 'Không có dữ liệu để xuất.'); });
             /*
             var exportData = (response.data || []).map(function (row, index) {
@@ -1897,69 +2065,234 @@
         });
     });
 
+    function portalPushMessage(result) {
+        if (!result.success) return result.message || 'Không thể đẩy cổng.';
+        var lines = ['Đã đẩy ' + result.done + ' hồ sơ. Bỏ qua ' + result.skipped
+            + ' hồ sơ. Thất bại ' + result.failed + ' hồ sơ.'];
+        if (result.uncertain) lines.push('Cần đối chiếu: ' + result.uncertain + ' hồ sơ.');
+        if (result.unprocessed) lines.push('Chưa xử lý: ' + result.unprocessed + ' hồ sơ.');
+        if (result.message) lines.push(result.message);
+        (result.details || []).forEach(function (item) {
+            lines.push((item.name || ('Hồ sơ #' + item.id)) + ': ' + item.reason);
+        });
+        if (result.failed_ids && result.failed_ids.length) lines.push('Có thể thử lại hồ sơ thất bại sau khi xử lý nguyên nhân.');
+        return lines.join('\n');
+    }
+
+    function updatePortalSelection(ids, result) {
+        var retryIds = result && result.success ? (result.failed_ids || []).map(Number) : [];
+        ids.forEach(function (id) {
+            if (retryIds.indexOf(id) === -1) delete selectedFileIds[id];
+        });
+        updateSelectionControls();
+    }
+
     $('#btn-push-portal').on('click', function () {
-        var ids = Object.keys(selectedFileIds).map(Number);
-        if (!ids.length) { alert('Vui lòng chọn file cần đẩy cổng.'); return; }
-        if (!confirm('Đẩy các file đã chọn lên cổng?')) return;
-        var button = $(this).prop('disabled', true);
-        $.post(baseUrl + 'file/pushPortal/', {ids: JSON.stringify(ids)}, function (r) {
-            alert(r.success ? 'Đã đẩy ' + r.done + ' hồ sơ. Bỏ qua ' + r.skipped + ' hồ sơ.' : r.message);
-            button.prop('disabled', false); selectedFileIds = {}; updateSelectionControls(); table.ajax.reload(null, false);
-        }, 'json').fail(function () { alert('Không thể đẩy cổng.'); button.prop('disabled', false); });
+        if (portalPushInProgress) return;
+        var ids = selectedPushIds();
+        if (!ids.length) { alert('Vui lòng chọn hồ sơ đủ điều kiện đẩy cổng.'); return; }
+        var excluded = Object.keys(selectedFileIds).length - ids.length;
+        if (!confirm('Đẩy ' + ids.length + ' hồ sơ đã chọn lên cổng?'
+            + (excluded ? '\nBỏ qua ' + excluded + ' hồ sơ chưa đủ điều kiện đẩy cổng.' : ''))) return;
+        portalPushInProgress = true;
+        updateSelectionControls();
+        $.post(baseUrl + 'file/pushPortal/', {ids: JSON.stringify(ids), csrf_token: csrfToken}, function (r) {
+            updatePortalSelection(ids, r);
+            alert(portalPushMessage(r));
+        }, 'json').fail(function (xhr) {
+            updatePortalSelection(ids, null);
+            alert(((xhr.responseJSON && xhr.responseJSON.message) || 'Không nhận được kết quả đẩy cổng.')
+                + '\nVui lòng kiểm tra trạng thái hồ sơ trước khi thử lại.');
+        }).always(function () {
+            portalPushInProgress = false;
+            updateSelectionControls();
+            requestFileData();
+        });
     });
 
     // ------------------------------------------------------------------
     // Đẩy cổng và lịch sử người dùng đã đẩy hồ sơ
     // ------------------------------------------------------------------
 
-    function loadPortalHistory() {
-        var list = $('#portal-history-list').empty();
-        list.append('<tr><td colspan="6" class="text-center">Đang tải...</td></tr>');
-        $.getJSON(baseUrl + 'file/getCongHosoData/', {
-            date: $('#portal-history-date').val() || '',
-            malk: $.trim($('#portal-history-malk').val()),
-            limit: 1000
-        }, function (response) {
-            list.empty();
-            if (response.error) {
-                list.append($('<tr><td colspan="6" class="text-center text-danger"></td></tr>').find('td').text(response.error).end());
+    var portalHistoryRequest = null, portalHistorySequence = 0;
+    var portalHistoryQuery = null, portalHistoryPage = 1, portalHistoryPages = 1, portalHistoryTotal = 0;
+    var portalHistoryExporting = false;
+
+    function portalHistoryDefaultDate() {
+        var date = selectedFileDate();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return date;
+        var today = new Date();
+        return today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+    }
+
+    function portalHistoryMessage(message, error) {
+        var cell = $('<td colspan="6" class="text-center">').text(message);
+        if (error) cell.addClass('text-danger');
+        $('#portal-history-list').empty().append($('<tr>').append(cell));
+    }
+
+    function portalHistoryControls(loading) {
+        $('#portal-history-prev').prop('disabled', loading || !portalHistoryQuery || portalHistoryPage <= 1);
+        $('#portal-history-next').prop('disabled', loading || !portalHistoryQuery || portalHistoryPage >= portalHistoryPages);
+        $('#btn-export-portal-history').prop('disabled', loading || portalHistoryExporting || !portalHistoryQuery || !portalHistoryTotal);
+        $('#portal-history-page').text(portalHistoryPage + ' / ' + portalHistoryPages);
+        $('#portal-history-total').text(loading ? 'Đang tải...' : (portalHistoryQuery ? 'Tổng số hồ sơ: ' + portalHistoryTotal.toLocaleString('vi-VN') : ''));
+    }
+
+    function requestPortalHistory(query) {
+        return $.ajax({ url: baseUrl + 'file/getCongHosoData/', data: query, dataType: 'json', timeout: 15000, cache: false });
+    }
+
+    function loadPortalHistory(query, page) {
+        var sequence = ++portalHistorySequence;
+        if (portalHistoryRequest) portalHistoryRequest.abort();
+        portalHistoryQuery = null;
+        portalHistoryPage = portalHistoryPages = 1;
+        portalHistoryTotal = 0;
+        portalHistoryControls(true);
+        portalHistoryMessage('Đang tải...', false);
+        portalHistoryRequest = requestPortalHistory($.extend({}, query, { page: page }));
+        portalHistoryRequest.done(function (response) {
+            if (sequence !== portalHistorySequence) return;
+            if (!response || response.error || !Array.isArray(response.data)) {
+                portalHistoryMessage(response && response.error || 'Dữ liệu lịch sử không hợp lệ.', true);
                 return;
             }
-            if (!response.data || !response.data.length) {
-                list.append('<tr><td colspan="6" class="text-center">Chưa có hồ sơ đã đẩy cổng.</td></tr>');
+            portalHistoryQuery = $.extend({}, query);
+            portalHistoryPage = Number(response.page) || 1;
+            portalHistoryPages = Number(response.pages) || 1;
+            portalHistoryTotal = Number(response.total) || 0;
+            var list = $('#portal-history-list').empty();
+            if (!response.data.length) {
+                portalHistoryMessage('Chưa có hồ sơ đã đẩy cổng.', false);
                 return;
             }
             response.data.forEach(function (row) {
                 var tr = $('<tr>');
-                [row.ngay_day, row.nguoi_day, row.malk, row.ten_file, row.cccd, row.id_khoa].forEach(function (value) {
+                [row.ngay_day, row.nguoi_day, row.malk, row.ten_file, row.ma_bn, row.khoa_name || row.id_khoa].forEach(function (value) {
                     tr.append($('<td>').text(value == null || value === '' ? '-' : value));
                 });
                 list.append(tr);
             });
-        }).fail(function () {
-            list.empty().append('<tr><td colspan="6" class="text-center text-danger">Không thể tải lịch sử đẩy cổng.</td></tr>');
+        }).fail(function (xhr, status) {
+            if (sequence !== portalHistorySequence || status === 'abort') return;
+            portalHistoryMessage(status === 'timeout' ? 'Hết thời gian tải lịch sử. Vui lòng thử lại.' : 'Không thể tải lịch sử đẩy cổng.', true);
+        }).always(function () {
+            if (sequence !== portalHistorySequence) return;
+            portalHistoryRequest = null;
+            portalHistoryControls(false);
         });
     }
 
-    $('#btn-portal-history').on('click', function () {
-        var selectedDate = selectedFileDate();
-        if (/^\d{4}-\d{2}-\d{2}$/.test(selectedDate || '')) {
-            $('#portal-history-date').val(selectedDate);
+    function searchPortalHistory() {
+        var period = $('#portal-history-period').val();
+        var date = $('#portal-history-date').val();
+        if (!(period === 'month' ? /^\d{4}-\d{2}$/ : /^\d{4}-\d{2}-\d{2}$/).test(date || '')) {
+            ++portalHistorySequence;
+            if (portalHistoryRequest) portalHistoryRequest.abort();
+            portalHistoryRequest = null;
+            portalHistoryQuery = null;
+            portalHistoryTotal = 0;
+            portalHistoryPage = portalHistoryPages = 1;
+            portalHistoryControls(false);
+            portalHistoryMessage('Vui lòng chọn ngày hoặc tháng hợp lệ.', true);
+            return;
         }
+        loadPortalHistory({ period: period, date: date, search: $.trim($('#portal-history-malk').val()),
+            khoa: $('#portal-history-khoa').val() || '', page_size: $('#portal-history-page-size').val() }, 1);
+    }
+
+    function resetPortalHistory() {
+        $('#portal-history-period').val('day');
+        $('#portal-history-date').attr('type', 'date').val(portalHistoryDefaultDate());
+        $('#portal-history-date-label').text('Ngày đẩy');
+        $('#portal-history-malk, #portal-history-khoa').val('');
+        $('#portal-history-page-size').val('50');
+        searchPortalHistory();
+    }
+
+    $('#btn-portal-history').on('click', function () {
         $('#modal-portal-history').modal('show');
-        loadPortalHistory();
+        resetPortalHistory();
+    });
+    $('#portal-history-period').on('change', function () {
+        var input = $('#portal-history-date');
+        var previous = input.val() || portalHistoryDefaultDate();
+        var month = $(this).val() === 'month';
+        var date = month ? previous.substring(0, 7) : (previous.length === 7 ? previous + '-01' : previous);
+        input.attr('type', month ? 'month' : 'date').val(date);
+        $('#portal-history-date-label').text(month ? 'Tháng đẩy' : 'Ngày đẩy');
+        searchPortalHistory();
+    });
+    $('#portal-history-date, #portal-history-khoa').on('change', searchPortalHistory);
+    $('#btn-search-portal-history').on('click', searchPortalHistory);
+    $('#btn-reset-portal-history').on('click', resetPortalHistory);
+    $('#portal-history-malk').on('keydown', function (event) {
+        if (event.key === 'Enter') { event.preventDefault(); searchPortalHistory(); }
+    });
+    $('#portal-history-page-size').on('change', searchPortalHistory);
+    $('#portal-history-prev').on('click', function () {
+        if (portalHistoryQuery && portalHistoryPage > 1) loadPortalHistory(portalHistoryQuery, portalHistoryPage - 1);
+    });
+    $('#portal-history-next').on('click', function () {
+        if (portalHistoryQuery && portalHistoryPage < portalHistoryPages) loadPortalHistory(portalHistoryQuery, portalHistoryPage + 1);
+    });
+    $('#modal-portal-history').on('hidden.bs.modal', function () {
+        ++portalHistorySequence;
+        if (portalHistoryRequest) portalHistoryRequest.abort();
+        portalHistoryRequest = null;
     });
 
-    $('#btn-search-portal-history').on('click', loadPortalHistory);
-    $('#btn-reset-portal-history').on('click', function () {
-        $('#portal-history-date, #portal-history-malk').val('');
-        loadPortalHistory();
-    });
-    $('#portal-history-malk').on('keydown', function (event) {
-        if (event.key === 'Enter') loadPortalHistory();
+    $('#btn-export-portal-history').on('click', function () {
+        if (!portalHistoryQuery || !portalHistoryTotal || portalHistoryExporting) return;
+        var query = $.extend({}, portalHistoryQuery, { page: 1, page_size: 250 });
+        var records = [], status = $('#portal-history-export-status');
+        portalHistoryExporting = true;
+        portalHistoryControls(false);
+        status.removeClass('text-danger').text('Đang tải dữ liệu xuất Excel...');
+        function finish(message, error) {
+            portalHistoryExporting = false;
+            status.toggleClass('text-danger', !!error).text(message);
+            portalHistoryControls(!!portalHistoryRequest);
+        }
+        function nextBatch() {
+            requestPortalHistory(query).done(function (response) {
+                if (!response || response.error || !Array.isArray(response.data)) {
+                    finish(response && response.error || 'Không thể xuất lịch sử.', true);
+                    return;
+                }
+                response.data.forEach(function (row) {
+                    records.push({ data: { STT: records.length + 1, NGAY_DAY: row.ngay_day || '', NGUOI_DAY: row.nguoi_day || '',
+                        MA_LK: row.malk || '', TEN_FILE: row.ten_file || '', MA_BN: row.ma_bn || '',
+                        MA_KHOA: row.id_khoa || '', TEN_KHOA: row.khoa_name || row.id_khoa || '' }, styles: {} });
+                });
+                status.text('Đã tải ' + records.length.toLocaleString('vi-VN') + ' hồ sơ...');
+                if (response.data.length === 250) {
+                    var lastId = String(response.data[response.data.length - 1].cursor_id || '');
+                    if (!/^\d+$/.test(lastId) || query.before_id === lastId) { finish('Không thể tiếp tục phân trang xuất Excel.', true); return; }
+                    query.before_id = lastId;
+                    nextBatch();
+                    return;
+                }
+                if (!records.length) { finish('Không có hồ sơ để xuất.', true); return; }
+                try {
+                    var sheets = [];
+                    for (var start = 0; start < records.length; start += 100000) {
+                        sheets.push({ name: 'Lịch sử ' + (sheets.length + 1), rows: records.slice(start, start + 100000) });
+                    }
+                    exportWorkbookSheets(sheets, 'lich_su_day_cong_' + query.date + '.xlsx').done(function () {
+                        finish('Đã xuất ' + records.length.toLocaleString('vi-VN') + ' hồ sơ.', false);
+                    }).fail(function () { finish('Không thể tạo file Excel.', true); });
+                } catch (error) { finish('Không thể tạo file Excel.', true); }
+            }).fail(function (xhr, state) {
+                finish(state === 'timeout' ? 'Hết thời gian tải dữ liệu xuất Excel. Vui lòng thử lại.' : 'Không thể tải dữ liệu xuất Excel.', true);
+            });
+        }
+        nextBatch();
     });
 
     $('#datatable-file').on('click', '.btn-push-warning', function () {
+        if (!canUpdateFile) return;
         warningPushFileId = Number($(this).attr('data-id'));
         $('#modal-push-warning').modal('show');
         var body = $('#push-warning-details').html('<tr><td colspan="5" class="text-center">Đang tải...</td></tr>');
@@ -1990,25 +2323,34 @@
     });
 
     $('#btn-confirm-push-warning').on('click', function () {
-        if (!warningPushFileId) return;
+        if (!warningPushFileId || portalPushInProgress) return;
+        var ids = [warningPushFileId];
+        portalPushInProgress = true;
+        updateSelectionControls();
         var button = $(this).prop('disabled', true);
-        $.post(baseUrl + 'file/pushPortal/', { ids: JSON.stringify([warningPushFileId]), confirm_warning: '1' }, function (response) {
+        $.post(baseUrl + 'file/pushPortal/', { ids: JSON.stringify(ids), confirm_warning: '1', csrf_token: csrfToken }, function (response) {
             $('#modal-push-warning').modal('hide');
             warningPushFileId = 0;
-            alert(response.success && response.done ? 'Đã đẩy hồ sơ cảnh báo lên cổng.' : (response.message || 'Không thể đẩy hồ sơ.'));
+            updatePortalSelection(ids, response);
+            alert(portalPushMessage(response));
+        }, 'json').fail(function (xhr) {
+            $('#modal-push-warning').modal('hide');
+            updatePortalSelection(ids, null);
+            alert(((xhr.responseJSON && xhr.responseJSON.message) || 'Không nhận được kết quả đẩy cổng.')
+                + '\nVui lòng kiểm tra trạng thái hồ sơ trước khi thử lại.');
+        }).always(function () {
+            portalPushInProgress = false;
+            button.prop('disabled', false);
+            updateSelectionControls();
             requestFileData();
-        }, 'json').fail(function () {
-            alert('Không thể đẩy hồ sơ cảnh báo lên cổng.');
-        }).always(function () { button.prop('disabled', false); });
+        });
     });
     $('#modal-push-warning').on('hidden.bs.modal', function () { warningPushFileId = 0; });
 
     $('#btn-reset-file-search').on('click', function () {
         window.clearTimeout(fileSearchTimer);
         $('#file-search').val('').focus();
-        fileSearchTerm = '';
-        table.search('');
-        requestFileData();
+        requestFileData(true, true);
     });
 
     $('#file-search').on('keydown', function (event) {
@@ -2020,7 +2362,7 @@
 
     $('#datatable-file').on('change', '.file-select', function () {
         var id = String($(this).val());
-        if (this.checked) selectedFileIds[id] = true;
+        if (this.checked && !this.disabled) selectedFileIds[id] = $(this).attr('data-selection-type');
         else delete selectedFileIds[id];
         updateSelectionControls();
     });
@@ -2028,12 +2370,13 @@
     $('#select-all-files').on('change', function () {
         var checked = this.checked;
         table.rows({ page: 'current', search: 'applied' }).data().each(function (row) {
-            if (row.da_day_cong) return;
             var id = String(row.id);
-            if (checked) selectedFileIds[id] = true;
+            var selection = selectionType(row);
+            if (checked && selection) selectedFileIds[id] = selection;
             else delete selectedFileIds[id];
         });
-        table.rows({ page: 'current' }).invalidate().draw(false);
+        $('#datatable-file .file-select:enabled').prop('checked', checked);
+        updateSelectionControls();
     });
 
     $('#btn-delete-selected').on('click', function () {
@@ -2048,7 +2391,7 @@
     // ------------------------------------------------------------------
 
     $('#btn-revalidate-all').on('click', function () {
-        if (revalidationInProgress) return;
+        if (revalidationInProgress || selectedFilePeriod() === 'month') return;
         revalidationInProgress = true;
         var selectedDate = selectedFileDate();
         if (!selectedDate) {
@@ -2057,26 +2400,42 @@
             return;
         }
         $('#file-stat-date').prop('disabled', true);
+        $('input[name="file-period"]').prop('disabled', true);
         var button = $(this).prop('disabled', true);
-        var originalHtml = button.html();
+        var maxConnectionFailures = 5;
+        var connectionFailures = 0;
 
-        function finish(message) {
+        function finish(message, resumeState) {
+            if (resumeState) pausedRevalidations[selectedDate] = resumeState;
+            else delete pausedRevalidations[selectedDate];
             revalidationInProgress = false;
-            $('#file-stat-processing').text('0');
-            $('.file-stat-processing > .fa').removeClass('file-stat-spin');
             $('#file-stat-date').prop('disabled', false);
-            button.prop('disabled', false).html(originalHtml);
+            $('input[name="file-period"]').prop('disabled', false);
+            button.prop('disabled', false).html(resumeState ? '<i class="fa fa-refresh"></i> Tiếp tục theo dõi quét lại' : revalidateButtonHtml);
+            refreshQueuedUploadProgress();
             requestFileData();
             alert(message);
         }
 
         function watchProgress(total) {
-            button.html('<i class="fa fa-refresh fa-spin"></i> Đang quét qua watcher...');
+            if (document.hidden) {
+                document.addEventListener('visibilitychange', function resumeProgress() {
+                    if (document.hidden) return;
+                    document.removeEventListener('visibilitychange', resumeProgress);
+                    watchProgress(total);
+                });
+                return;
+            }
+            if (!connectionFailures) button.html('<i class="fa fa-refresh fa-spin"></i> Đang quét qua watcher...');
             $.ajax({
-                url: baseUrl + 'file/revalidationProgress/', type: 'GET', dataType: 'json',
+                url: baseUrl + 'file/revalidationProgress/', type: 'GET', dataType: 'json', timeout: 15000,
                 data: { date: selectedDate }
             }).done(function (response) {
-                if (!response.success) { finish(response.message || 'Không thể đọc tiến độ quét lại.'); return; }
+                if (!response || !response.success || !response.progress) {
+                    finish((response && response.message || 'Không thể đọc tiến độ quét lại.') + '\nBạn có thể tiếp tục theo dõi sau.', { total: total });
+                    return;
+                }
+                connectionFailures = 0;
                 var progress = response.progress || {};
                 var remaining = Number(progress.remaining) || 0;
                 $('#file-stat-total').text(Number(progress.total) || 0);
@@ -2088,12 +2447,23 @@
                 $('#file-stat-processing').text(Number(progress.processing) || remaining);
                 $('.file-stat-processing > .fa').toggleClass('file-stat-spin', (Number(progress.processing) || remaining) > 0);
                 if (remaining > 0) {
-                    button.html('<i class="fa fa-refresh fa-spin"></i> Đang quét qua watcher... (' + (total - remaining) + '/' + total + ')');
-                    window.setTimeout(function () { watchProgress(total); }, 1000);
+                    var progressText = total === null || remaining > total
+                        ? 'Còn ' + remaining + ' file'
+                        : (total - remaining) + '/' + total;
+                    button.html('<i class="fa fa-refresh fa-spin"></i> Đang quét qua watcher... (' + progressText + ')');
+                    window.setTimeout(function () { watchProgress(total); }, 2000 + Math.random() * 1000);
                     return;
                 }
-                finish('Đã đưa ' + total + ' file vào watcher để quét lại.');
-            }).fail(function () { window.setTimeout(function () { watchProgress(total); }, 1500); });
+                finish(total === null ? 'Không còn hồ sơ chờ quét lại. Bạn có thể tạo yêu cầu quét lại nếu cần.' : 'Đã quét xong ' + total + ' file.');
+            }).fail(function () {
+                connectionFailures++;
+                if (connectionFailures >= maxConnectionFailures) {
+                    finish('Mất kết nối sau 5 lần kiểm tra liên tiếp. Hàng đợi trên máy chủ có thể vẫn đang xử lý. Bấm Tiếp tục theo dõi quét lại khi kết nối ổn định.', { total: total });
+                    return;
+                }
+                button.html('<i class="fa fa-exclamation-triangle"></i> Mất kết nối (' + connectionFailures + '/' + maxConnectionFailures + '), đang thử lại...');
+                window.setTimeout(function () { watchProgress(total); }, 5000);
+            });
         }
         /*
         function processNextBatch(total, completed, errorCount) {
@@ -2130,38 +2500,17 @@
             });
         } */
 
-        function watchProgressSse(total) {
-            button.html('<i class="fa fa-refresh fa-spin"></i> Đang quét realtime...');
-            if (!window.EventSource) { watchProgress(total); return; }
-            var stream = new EventSource(baseUrl + 'file/revalidationStream/?date=' + encodeURIComponent(selectedDate), { withCredentials: true });
-            var receivedEvent = false;
-            var watchdog = window.setTimeout(function () {
-                if (receivedEvent) return;
-                stream.close();
-                watchProgress(total);
-            }, 2000);
-            function closeStream() { window.clearTimeout(watchdog); stream.close(); }
-            stream.addEventListener('progress', function (event) {
-                receivedEvent = true;
-                window.clearTimeout(watchdog);
-                var data = JSON.parse(event.data || '{}');
-                var progress = data.progress || {};
-                var remaining = Number(progress.remaining) || 0;
-                $('#file-stat-total').text(Number(progress.total) || 0);
-                $('#file-stat-success').text(Number(progress.success) || 0);
-                $('#file-stat-failed').text(Number(progress.failed) || 0);
-                $('#file-stat-processing').text(Number(progress.processing) || remaining);
-                $('.file-stat-processing > .fa').toggleClass('file-stat-spin', (Number(progress.processing) || remaining) > 0);
-                button.html('<i class="fa fa-refresh fa-spin"></i> Đang quét realtime... (' + (total - remaining) + '/' + total + ')');
-                if (remaining <= 0) { closeStream(); finish('Đã quét xong ' + total + ' file.'); }
-            });
-            stream.addEventListener('error', function () { closeStream(); watchProgress(total); });
+
+        if (pausedRevalidations[selectedDate]) {
+            watchProgress(pausedRevalidations[selectedDate].total);
+            return;
         }
 
         $.ajax({
             url: baseUrl + 'file/revalidateAll/',
             type: 'POST',
             dataType: 'json',
+            timeout: 15000,
             data: { csrf_token: csrfToken, date: selectedDate }
         }).done(function (response) {
             if (!response.success) {
@@ -2169,29 +2518,18 @@
                 return;
             }
             var total = Number(response.total) || Number(response.queued) || 0;
-            watchProgressSse(total);
+            if (total === 0) {
+                finish(response.message || 'Không có hồ sơ chưa đẩy cổng cần quét lại.');
+                return;
+            }
+            refreshQueuedUploadProgress();
+            watchProgress(total);
         }).fail(function (xhr) {
             var message = xhr.responseJSON && xhr.responseJSON.message
                 ? xhr.responseJSON.message : 'Không thể tạo hàng đợi quét lại.';
-            finish(message);
+            finish(message + '\nChưa xác định yêu cầu đã được tiếp nhận hay chưa. Hãy tiếp tục theo dõi để kiểm tra.', { total: null });
         });
     });
-
-    // Files imported/revalidated by background workers do not pass through
-    // this page. Refresh quickly while something is processing, and keep the
-    // previous low-frequency refresh while idle.
-    var lastIdleFileRefreshAt = Date.now();
-    setInterval(function () {
-        if (document.hidden) return;
-        var processing = Number($('#file-stat-processing').text()) || 0;
-        var now = Date.now();
-        // Upload progress already refreshes the table every second. This
-        // fallback mainly keeps revalidation (including after F5) live.
-        if ((processing > 0 && queuedUploadProcessing <= 0)
-            || now - lastIdleFileRefreshAt >= 30000) {
-            if (requestFileData(false) && processing <= 0) lastIdleFileRefreshAt = now;
-        }
-    }, 2000);
 
     refreshQueuedUploadProgress();
 
@@ -2199,220 +2537,54 @@
     // Upload XML: chỉ đưa file vào queue, watcher xử lý ở background
     // ------------------------------------------------------------------
 
-    $('#btn-open-upload').on('click', function () {
-        $('#form-upload-xml')[0].reset();
-        $('#xml-drop-file-name').hide().text('');
-        $('#xml-drop-zone').removeClass('is-dragging is-uploading');
-        $('#upload-message').hide();
-        $('#modal-upload-xml').modal('show');
-    });
-
-    function uploadSingleXmlFile(file) {
-        var formData = new FormData();
-        var khoaField = $('#upload-id-khoa');
-        var uploadKhoa = khoaField.length ? khoaField.val() : $('#current-user-khoa').val();
-        formData.append('xmlFile', file, file.name);
-        formData.append('id_khoa', uploadKhoa || '');
-        formData.append('csrf_token', csrfToken);
-        return $.ajax({
-            url: baseUrl + 'file/upload/',
-            type: 'POST',
-            data: formData,
-            processData: false,
-            contentType: false,
-            dataType: 'json'
+    if (canUploadFile) {
+        window.FileProcessingPopup({
+            idPrefix: 'file',
+            trigger: '#btn-open-upload',
+            dropTarget: '.file-table-scroll',
+            uploadUrl: baseUrl + 'file/upload/',
+            progressUrl: baseUrl + 'file/uploadProgress/',
+            csrfToken: csrfToken,
+            fileField: 'xmlFile',
+            beginUrl: baseUrl + 'file/beginUploadBatch/',
+            validateFile: function (file) {
+                if (!/\.xml$/i.test(file.name || '')) return 'File không có đuôi .xml.';
+                if (!file.size || file.size > 5242880) return 'Dung lượng phải từ 1 byte đến 5 MB.';
+                return '';
+            },
+            appendFormData: function (form) {
+                var khoaField = $('#upload-id-khoa');
+                form.append('id_khoa', (khoaField.length ? khoaField.val() : $('#current-user-khoa').val()) || '');
+            },
+            onStart: function () {
+                uploadInProgress = true;
+                uploadGeneration++;
+                window.clearTimeout(queuedUploadProgressTimer);
+            },
+            onComplete: function () {
+                uploadInProgress = false;
+                uploadGeneration++;
+                requestFileData(true);
+                refreshQueuedUploadProgress();
+            }
         });
-    }
-
-    function uploadXmlFiles(fileList) {
-        if (uploadInProgress) return;
-        var files = Array.prototype.slice.call(fileList || []);
-        if (!files.length) {
-            showUploadMessage('Vui lòng chọn ít nhất một file XML.', false);
-            return;
-        }
-
-        uploadInProgress = true;
-        batchUploadProgressActive = true;
-        queuedUploadProcessing = files.length;
-        $('#file-stat-processing').text(files.length);
-        $('.file-stat-processing > .fa').addClass('file-stat-spin');
-        $('#xml-drop-zone').addClass('is-uploading');
-        $('#btn-upload-xml').prop('disabled', true);
-        var succeeded = 0;
-        var failed = 0;
-        var details = [];
-        var queuedFileNames = [];
-
-        function waitForImportedFiles() {
-            if (!queuedFileNames.length) {
-                batchUploadProgressActive = false;
-                queuedUploadProcessing = 0;
-                $('#file-stat-processing').text('0');
-                $('.file-stat-processing > .fa').removeClass('file-stat-spin');
-                requestFileData();
-                refreshQueuedUploadProgress();
-                return;
-            }
-            $.ajax({
-                url: baseUrl + 'file/uploadProgress/', type: 'POST', dataType: 'json',
-                data: { files: JSON.stringify(queuedFileNames), date: selectedFileDate() }
-            }).done(function (response) {
-                var remaining = Number(response.remaining) || 0;
-                queuedUploadProcessing = remaining;
-                var statistics = response.statistics || {};
-                $('#file-stat-total').text(Number(statistics.total) || 0);
-                $('#file-stat-success').text(Number(statistics.success) || 0);
-                $('#file-stat-failed').text(Number(statistics.failed) || 0);
-                $('#file-stat-processing').text(remaining);
-                if (!response.success || remaining > 0) {
-                    window.setTimeout(function () { requestFileData(false); }, 0);
-                    window.setTimeout(waitForImportedFiles, 1000);
-                    return;
-                }
-                batchUploadProgressActive = false;
-                $('.file-stat-processing > .fa').removeClass('file-stat-spin');
-                requestFileData();
-                refreshQueuedUploadProgress();
-            }).fail(function () { window.setTimeout(waitForImportedFiles, 1500); });
-        }
-
-        function finishQueue() {
-            uploadInProgress = false;
-            $('#xml-drop-zone').removeClass('is-uploading');
-            $('#btn-upload-xml').prop('disabled', false);
-            $('#form-upload-xml')[0].reset();
-            $('#xml-drop-file-name').text('Đã tải ' + files.length + ' file').show();
-
-            var summary = 'Đã đưa ' + succeeded + ' file vào hàng đợi, ' + failed + ' file tải thất bại.';
-            if (details.length) summary += '\n' + details.join('\n');
-            showUploadMessage(summary, failed === 0);
-            waitForImportedFiles();
-        }
-
-        function processFile(index) {
-            if (index >= files.length) {
-                finishQueue();
-                return;
-            }
-            $('#file-stat-processing').text(files.length - index);
-
-            var file = files[index];
-            $('#xml-drop-file-name').text(file.name).show();
-            showUploadMessage(
-                'Đang tải file ' + (index + 1) + '/' + files.length + ': ' + file.name,
-                true
-            );
-
-            if (!/\.xml$/i.test(file.name || '')) {
-                failed++;
-                details.push(file.name + ': không phải file .xml.');
-                processFile(index + 1);
-                return;
-            }
-            if (!file.size || file.size > 5242880) {
-                failed++;
-                details.push(file.name + ': dung lượng phải từ 1 byte đến 5 MB.');
-                processFile(index + 1);
-                return;
-            }
-
-            uploadSingleXmlFile(file).done(function (response) {
-                if (response.success) {
-                    succeeded++;
-                    queuedFileNames.push(response.name || file.name);
-                } else {
-                    failed++;
-                    details.push(file.name + ': ' + (response.message || 'Không thể nhập file.'));
-                }
-            }).fail(function (xhr) {
-                failed++;
-                var message = xhr.responseJSON && xhr.responseJSON.message
-                    ? xhr.responseJSON.message : 'Có lỗi xảy ra khi tải file lên.';
-                details.push(file.name + ': ' + message);
-            }).always(function () {
-                queuedUploadProcessing = Math.max(0, files.length - index - 1);
-                $('#file-stat-processing').text(Math.max(0, files.length - index - 1));
-                processFile(index + 1);
-            });
-        }
-
-        processFile(0);
-    }
-
-    $('#form-upload-xml').on('submit', function (event) {
-        event.preventDefault();
-        var input = $('#xmlFile')[0];
-        uploadXmlFiles(input.files);
-    });
-
-    $('#xmlFile').on('change', function () {
-        if (this.files.length) uploadXmlFiles(this.files);
-    });
-
-    $('#xml-drop-zone')
-        .on('click', function (event) {
-            if (!uploadInProgress && event.target.id !== 'xmlFile') $('#xmlFile').trigger('click');
-        })
-        .on('keydown', function (event) {
-            if (!uploadInProgress && (event.key === 'Enter' || event.key === ' ')) {
+    } else {
+        $(document).on('dragover drop', function (event) {
+            var transfer = event.originalEvent && event.originalEvent.dataTransfer;
+            if (transfer && transfer.types && Array.prototype.indexOf.call(transfer.types, 'Files') !== -1) {
                 event.preventDefault();
-                $('#xmlFile').trigger('click');
             }
-        })
-        .on('dragenter dragover', function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (!uploadInProgress) $(this).addClass('is-dragging');
-        })
-        .on('dragleave dragend', function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            $(this).removeClass('is-dragging');
-        })
-        .on('drop', function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            $(this).removeClass('is-dragging');
-            if (uploadInProgress) return;
-            var files = event.originalEvent.dataTransfer.files;
-            uploadXmlFiles(files);
         });
+    }
 
-    $('.file-table-scroll')
-        .on('dragenter dragover', function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (!uploadInProgress) $(this).addClass('is-dragging-file');
-        })
-        .on('dragleave dragend', function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (!event.relatedTarget || !$.contains(this, event.relatedTarget)) {
-                $(this).removeClass('is-dragging-file');
-            }
-        })
-        .on('drop', function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            $(this).removeClass('is-dragging-file');
-            if (uploadInProgress) return;
-            var files = event.originalEvent.dataTransfer.files;
-            if (!files || !files.length) return;
-            $('#modal-upload-xml').modal('show');
-            uploadXmlFiles(files);
-        });
-
-    $(document).on('dragover drop', function (event) {
-        if ($(event.target).closest('#xml-drop-zone, .file-table-scroll').length) return;
-        event.preventDefault();
-    });
 
     $('#datatable-file').on('click', '.summary-error-field-link', function (event) {
         event.preventDefault();
         event.stopPropagation();
         var target = String($(this).attr('data-field-target') || '');
-        var viewButton = $(this).closest('tr').find('.btn-view-file').first();
+        var row = $(this).closest('tr');
+        if (row.hasClass('child')) row = row.prev();
+        var viewButton = row.find('.btn-view-file').first();
         if (!viewButton.length) return;
         viewButton.data('summary-field-target', target).trigger('click');
     });
@@ -2422,7 +2594,7 @@
         var name = $(this).attr('data-malk');
         var summaryFieldTarget = String($(this).data('summary-field-target') || '');
         $(this).removeData('summary-field-target');
-        $('#btn-view-audit').data('malk', name);
+        $('#btn-view-audit').data('file-id', id).removeClass('active');
         $('#audit-panel').hide();
         currentDecodedContent = null;
         currentValidationResults = [];
@@ -2506,21 +2678,35 @@
         var panel = $('#audit-panel'), list = $('#audit-list').empty();
         $('.xml-view-layout, #patient-info').hide();
         $('#btn-view-audit').addClass('active');
-        $.getJSON(baseUrl + 'file/getAuditLogs/', {ma_lk: $(this).data('malk')}, function (response) {
-            if (!response.success) { list.append($('<tr><td colspan="5">').text(response.message)); }
-            else if (!response.data.length) { list.append('<tr><td colspan="5">Chưa có nhật ký.</td></tr>'); }
+        var fileId = $(this).data('file-id');
+        var statusNames = {0: 'Không lỗi', 1: 'Chưa sửa', 2: 'Sửa chưa đạt', 3: 'Đã sửa'};
+        function transition(before, after, labels) {
+            function format(value) {
+                return value == null ? '—' : (labels ? (labels[value] || '—') : String(value));
+            }
+            return before == null && after == null ? '—' : format(before) + ' → ' + format(after);
+        }
+        $.getJSON(baseUrl + 'file/getAuditLogs/', {id: fileId}, function (response) {
+            if ($('#btn-view-audit').data('file-id') !== fileId || !$('#btn-view-audit').hasClass('active')) return;
+            if (!response.success) { list.append($('<tr><td colspan="9">').text(response.message)); }
+            else if (!response.data.length) { list.append('<tr><td colspan="9">Chưa có nhật ký.</td></tr>'); }
             else response.data.forEach(function (row) {
                 var tr = $('<tr>');
                 [row.created_at,row.action,row.username,row.khoa_name].forEach(function (value) {
                     tr.append($('<td>').text(value || '-'));
                 });
+                tr.append($('<td>').text(transition(row.old_status, row.new_status, statusNames)));
+                tr.append($('<td>').text(transition(row.old_error_count, row.new_error_count)));
+                tr.append($('<td>').text(transition(row.old_warning_count, row.new_warning_count)));
+                tr.append($('<td>').text(row.duration_ms == null ? '—' : Number(row.duration_ms).toLocaleString('vi-VN') + ' ms'));
                 var detail = row.error_detail || '-';
                 tr.append($('<td class="audit-detail-value">').addClass(row.error_detail ? 'is-error' : 'is-ok').text(detail));
                 list.append(tr);
             });
             panel.show();
         }).fail(function () {
-            list.empty().append('<tr><td colspan="5">Không thể tải nhật ký.</td></tr>');
+            if ($('#btn-view-audit').data('file-id') !== fileId || !$('#btn-view-audit').hasClass('active')) return;
+            list.empty().append('<tr><td colspan="9">Không thể tải nhật ký.</td></tr>');
             panel.show();
         });
     });
@@ -2602,6 +2788,7 @@
 
 
     $('#datatable-file').on('click', '.btn-delete-file', function () {
+        if (!canDeleteFile) return;
         fileIdsToDelete = [Number($(this).attr('data-id'))];
         $('#delete-file-name').text($(this).attr('data-name'));
         $('#modal-delete-xml').modal('show');
@@ -2618,6 +2805,7 @@
         function finishDelete(errorMessage) {
             deletedIds.forEach(function (id) { delete selectedFileIds[String(id)]; });
             button.prop('disabled', false).html(originalHtml);
+            refreshQueuedUploadProgress();
             fileIdsToDelete = [];
             $('#modal-delete-xml').modal('hide');
             requestFileData();

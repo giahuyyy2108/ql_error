@@ -14,6 +14,26 @@
     var khoaOutputButton = $('#save-khoa-output-paths');
     var khoaOutputMessage = $('#khoa-output-message');
 
+    $('#save-xml-import-limit').on('click', function () {
+        var input = $('#xml-import-limit');
+        var button = $(this);
+        var message = $('#xml-import-limit-message');
+        if (!input[0].checkValidity()) {
+            input[0].reportValidity();
+            return;
+        }
+        input.add(button).prop('disabled', true);
+        message.removeClass('is-success is-error').text('Đang lưu...');
+        $.ajax({ url: baseUrl + 'hethong/updateImportLimit/', type: 'POST', dataType: 'json',
+            data: { max_files: input.val(), csrf_token: csrfToken }
+        }).done(function (response) {
+            if (response.success) input.val(response.max_files);
+            message.addClass(response.success ? 'is-success' : 'is-error').text(response.message);
+        }).fail(function () {
+            message.addClass('is-error').text('Không thể lưu cấu hình import.');
+        }).always(function () { input.add(button).prop('disabled', false); });
+    });
+
     function escapeHtml(value) {
         return $('<div>').text(value == null ? '' : value).html();
     }

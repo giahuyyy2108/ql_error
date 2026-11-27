@@ -144,6 +144,7 @@ $connect = '';
 require $projectRoot . '/web_src/common/mysql.php';
 require $projectRoot . '/web_src/bean/FilePeer.php';
 require $projectRoot . '/web_src/common/XmlFileImportService.php';
+require_once $projectRoot . '/web_src/common/UploadReceiptService.php';
 require $projectRoot . '/web_src/common/XmlRulesValidator.php';
 require $projectRoot . '/web_src/bean/XmlValidationRulePeer.php';
 require $projectRoot . '/web_src/bean/ApiValidationConfigPeer.php';
@@ -525,6 +526,8 @@ $process = function ($path) use (
     $oldPath = null;
     $journalPath = $path . '.import.json';
     $reconnect = false;
+    $receipts = new UploadReceiptService($inboxDir);
+    $receiptId = null;
     $removeCopy = static function ($copyPath) {
         if ($copyPath === null) return;
         if (is_file($copyPath)) @unlink($copyPath);
@@ -555,6 +558,8 @@ $process = function ($path) use (
     };
 
     try {
+        $receiptId = $receipts->current($name);
+        $receipts->update($receiptId, 'processing', 'Đang kiểm tra và lưu hồ sơ XML.');
         $metadata = $filePeer->getUploadQueueMetadata($name);
         try {
             $size = filesize($path);
@@ -580,6 +585,12 @@ $process = function ($path) use (
             if ($inputHash === false) throw new RuntimeException('Không thể xác định mã hash XML.');
             if (($journal['input_hash'] ?? null) === $inputHash
                 && $filePeer->hasImportAudit($journal['audit_id'], $maLk, $journal['new_path'])) {
+                if (isset($journal['receipt_status'])) {
+                    // Older committed journals used 'failed' for validation errors.
+                    $receiptStatus = $journal['receipt_status'] === 'failed' ? 'error' : $journal['receipt_status'];
+                    $receipts->update($receiptId, $receiptStatus, $journal['receipt_message']);
+                    $receiptId = null;
+                }
                 if (!@unlink($path)) throw new RuntimeException('Không thể dọn file import đã hoàn tất.');
                 @unlink($journalPath);
                 return;
@@ -592,12 +603,12 @@ $process = function ($path) use (
         $filePeer->beginImportTransaction();
         $transaction = true;
         $existing = $filePeer->getByMaLk($maLk, true);
-        if ($existing && $existing['processing_status'] === 'revalidating') {
-            throw new XmlImportBusyException('Hồ sơ đang được quét lại.');
-        }
         $xml1 = XmlFileDecoder::extractValuesFromFileType($decoded['content'], 'XML1', array('MA_KHOA'));
         $idKhoa = $filePeer->resolveRootKhoaCode($xml1['MA_KHOA']);
         $filePeer->assertImportKhoa($metadata['username'], $idKhoa, $existing);
+        if ($existing && $existing['processing_status'] === 'revalidating') {
+            throw new XmlImportBusyException('Hồ sơ đang được quét lại.');
+        }
 
         // Keep the old XML and its error report in place until commit.
         if ($existing) {
@@ -646,9 +657,13 @@ $process = function ($path) use (
         );
         $inputHash = hash_file('sha256', $path);
         if ($inputHash === false) throw new RuntimeException('Không thể xác định mã hash XML.');
+        $receiptStatus = $status === 'failed' ? 'error' : 'passed';
+        $receiptMessage = $status === 'failed'
+            ? (XmlFileRevalidationService::errorDetail($validation) ?: 'Hồ sơ không đạt kiểm tra XML.')
+            : 'Hồ sơ đã được kiểm tra và lưu thành công.';
         $journal = json_encode(array(
             'audit_id' => $auditId, 'ma_lk' => $maLk, 'new_path' => $finalStoredPath,
-            'input_hash' => $inputHash
+            'input_hash' => $inputHash, 'receipt_status' => $receiptStatus, 'receipt_message' => $receiptMessage
         ), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         if ($journal === false || file_put_contents($journalPath . '.tmp', $journal, LOCK_EX) !== strlen($journal)
             || !rename($journalPath . '.tmp', $journalPath)) {
@@ -658,6 +673,8 @@ $process = function ($path) use (
         $commitAttempted = true;
         $filePeer->commitImportTransaction();
         $transaction = false;
+        $receipts->update($receiptId, $receiptStatus, $receiptMessage);
+        $receiptId = null;
         if ($oldPath !== null) {
             $removeCopy($oldPath);
             if (is_file($oldPath)) $log('Chưa thể dọn phiên bản XML cũ đã lưu lịch sử: ' . $oldPath, 'WARNING');
@@ -702,6 +719,8 @@ $process = function ($path) use (
                     @unlink($reportPath);
                     throw new RuntimeException('Không thể lưu lý do từ chối XML.');
                 }
+                $receipts->update($receiptId, 'failed', $exception->getMessage());
+                $receiptId = null;
                 if (!rename($path, $failedPath)) {
                     @unlink($reportPath);
                     throw new RuntimeException('Không thể chuyển file bị từ chối.');
@@ -713,6 +732,13 @@ $process = function ($path) use (
             }
         } else {
             $reconnect = true;
+        }
+        if ($receiptId !== null) {
+            try {
+                $receipts->update($receiptId, 'processing', 'Xử lý tạm thời gặp lỗi. Worker sẽ thử lại.');
+            } catch (Throwable $ignored) {
+                $log('Không thể cập nhật kết quả upload: ' . $name, 'WARNING');
+            }
         }
         $log('Import XML ' . $name . ': ' . $exception->getMessage(), 'ERROR');
     } finally {
