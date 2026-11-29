@@ -1,6 +1,7 @@
 <div class="x_panel">
 	  <div class="x_title table-title">
-		<h2>Nhóm quyền</h2>						
+		<h2>Nhóm quyền</h2>
+		<button type="button" class="btn btn-info pull-right add-new" id="btn-add-nhomquyen" style="display:none"><i class="fa fa-plus"></i> Thêm nhóm quyền</button>
 		<div class="clearfix"></div>
 	  </div>	 
 	  <div class="x_content">		
@@ -18,29 +19,44 @@
 	  </div>
 	</div>
 
-<!--  Modal phan quyen -->
-<div class="modal fade" id="modal-phanquyen" role="dialog">
-    <div class="modal-dialog">    
-      <!-- Modal content-->
-      <div class="modal-content">        
-		<div class="modal-header text-center">
-			<button type="button" class="close" data-dismiss="modal">&times;</button>
-			<h4 class="modal-title">Modal Header</h4>
-        </div>
-        <div class="modal-body" style="height: 600px;overflow-y: scroll;"> 
-			
+<div class="modal fade" id="modal-add-nhomquyen" role="dialog">
+	<div class="modal-dialog">
+		<div class="modal-content">
+			<form id="form-add-nhomquyen">
+				<div class="modal-header">
+					<button type="button" class="close" data-dismiss="modal">&times;</button>
+					<h4 class="modal-title">Thêm nhóm quyền</h4>
+				</div>
+				<div class="modal-body">
+					<div class="form-group">
+						<label for="new-nhomquyen-name">Tên nhóm quyền</label>
+						<input type="text" class="form-control" id="new-nhomquyen-name" maxlength="255" required>
+					</div>
+					<div class="alert alert-danger" id="new-nhomquyen-error" role="alert" style="display:none"></div>
+				</div>
+				<div class="modal-footer">
+					<button type="button" class="btn btn-default" data-dismiss="modal">Hủy</button>
+					<button type="submit" class="btn btn-info"><i class="fa fa-floppy-o"></i> Lưu</button>
+				</div>
+			</form>
 		</div>
-        <div class="modal-footer">
-			<div class="col-xs-6 col-sm-6 col-md-6" style="text-align: left;">
-				<button type="button" class="btn btn-info save-hang-modal"><i class="fa fa-floppy-o"></i> Lưu phân quyền</button>
-			</div>
-			<div class="col-xs-6 col-sm-6 col-md-6" style=" display: flex; justify-content: flex-end;">
-				<button type="button" class="btn btn-secondary" data-dismiss="modal">Close</button>
-			<div>
-        </div>
-      </div>
-		</div>
-    </div>
 	</div>
 </div>
-<!-- End Modal add sp vao kho -->
+
+<div class="modal fade" id="modal-phanquyen" role="dialog">
+	<div class="modal-dialog">
+		<div class="modal-content">
+			<div class="modal-header text-center">
+				<button type="button" class="close" data-dismiss="modal">&times;</button>
+				<h4 class="modal-title">Phân quyền nhóm</h4>
+			</div>
+			<div class="modal-body" style="max-height: 70vh; overflow-y: auto;"></div>
+			<div class="modal-footer">
+				<div class="pull-left">
+					<button type="button" class="btn btn-info save-hang-modal" disabled><i class="fa fa-floppy-o"></i> Lưu phân quyền</button>
+				</div>
+				<button type="button" class="btn btn-default" data-dismiss="modal">Đóng</button>
+			</div>
+		</div>
+	</div>
+</div>

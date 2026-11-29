@@ -1,6 +1,7 @@
 <?PHP
 require_once ("web_src/bean/User.php");
 require_once ("web_src/bean/NhomQuyenPeer.php");
+require_once ("web_src/common/PasswordHash.php");
 
 class UserPeer
 {
@@ -35,6 +36,7 @@ class UserPeer
 		$user->setUser("maNQ", $result["maNQ"]);
 		$user->setUser("id_khoa", isset($result["id_khoa"]) ? $result["id_khoa"] : null);
 		$user->setUser("nd_block", $result["nd_block"]);
+		$user->setUser('session_version', isset($result['session_version']) ? (string) $result['session_version'] : null);
 		//$user->setUser("changeQuyen",$result["changeQuyen"]);			
 
 		return $user;
@@ -71,7 +73,7 @@ class UserPeer
 				$nhomQuyenCu = $this->nhomquyenpeer->getNQID($user->getUser("maNQ"));
 				$noidungcu = "Username: " . $user->getUser("username")
 					. "; Họ và tên: " . $user->getUser("hoTen")
-					. "; Tên nhóm quyền: " . $nhomQuyenCu->get("tenNQ");
+					. "; Tên nhóm quyền: " . ($nhomQuyenCu ? $nhomQuyenCu->get("tenNQ") : '');
 			} else {
 				$noidung = "Username: " . $_User->getUser("username")
 					. "; Họ và tên: " . $_User->getUser("hoTen")
@@ -81,7 +83,7 @@ class UserPeer
 				$nhomQuyenCu = $this->nhomquyenpeer->getNQID($user->getUser("maNQ"));
 				$noidungcu = "Username: " . $user->getUser("username")
 					. "; Họ và tên: " . $user->getUser("hoTen")
-					. "; Tên nhóm quyền: " . $nhomQuyenCu->get("tenNQ")
+					. "; Tên nhóm quyền: " . ($nhomQuyenCu ? $nhomQuyenCu->get("tenNQ") : '')
 					. "; Người dùng khóa: " . ($user->getUser("nd_block") == 1 ? "Đã xóa" : "Chưa khóa");
 			}
 		}
@@ -110,7 +112,7 @@ class UserPeer
 		return false;
 	}
 
-	function getUsers($searchString, $arrUser)
+	function getUsers($searchString, $arrUser, $idKhoa = null)
 	{
 		global $connect;
 		$excludedIds = [];
@@ -126,11 +128,19 @@ class UserPeer
 		if (!empty($excludedIds)) {
 			$sql .= " AND `id` NOT IN (" . implode(',', $excludedIds) . ")";
 		}
-		$sql .= " AND `id` != 11 ORDER BY `hoTen` ASC";
+		$sql .= " AND `id` != 11";
+		if ($idKhoa !== null) {
+			$sql .= " AND `adminType` = '0' AND `id_khoa` = ?";
+		}
+		$sql .= " ORDER BY `hoTen` ASC";
 
 		$searchPattern = '%' . $searchString . '%';
 		$statement = $connect->prepare($sql);
-		$statement->bind_param('ss', $searchPattern, $searchPattern);
+		if ($idKhoa !== null) {
+			$statement->bind_param('sss', $searchPattern, $searchPattern, $idKhoa);
+		} else {
+			$statement->bind_param('ss', $searchPattern, $searchPattern);
+		}
 		$statement->execute();
 		$result = $statement->get_result();
 		$arrList = [];
@@ -170,7 +180,23 @@ class UserPeer
 		if ($queryResult && $queryResult->num_rows > 0) {
 			$result = $queryResult->fetch_array(MYSQLI_BOTH);
 			$statement->close();
-			if (md5($pass) == $result["password"]) {
+			$storedHash = (string) $result['password'];
+			if (PasswordHash::verify($pass, $storedHash)) {
+				if (PasswordHash::needsRehash($storedHash)) {
+					$newHash = PasswordHash::create($pass);
+					if (!$this->replacePasswordHash((int) $result['id'], $storedHash, $newHash)) {
+						// A concurrent login or password reset may have changed the hash.
+						$current = $this->getUser($username);
+						if (!$current || (int) $current->getUser('id') !== (int) $result['id']
+							|| (int) $current->getUser('nd_block') !== 0
+							|| !PasswordHash::verify($pass, (string) $current->getUser('password'))
+							|| PasswordHash::needsRehash((string) $current->getUser('password'))) {
+							return false;
+						}
+						$current->setUser('password', '');
+						return $current;
+					}
+				}
 				return $this->setUser($result);
 			}
 			return false;
@@ -231,7 +257,7 @@ class UserPeer
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 			);
 			$username = $user->getUser("username");
-			$passwordHash = md5($user->getUser("password"));
+			$passwordHash = PasswordHash::create($user->getUser("password"));
 			$hoTen = $user->getUser("hoTen");
 			$diaChi = $user->getUser("diaChi");
 			$email = $user->getUser("email");
@@ -281,10 +307,11 @@ class UserPeer
 						$userId
 					);
 				} else {
-					$passwordHash = md5($user->getUser("password"));
+					$passwordHash = PasswordHash::create($user->getUser("password"));
 					$statement = $connect->prepare(
 						"UPDATE `user` SET
-							`password` = ?, `diaChi` = ?, `hoTen` = ?, `email` = ?,
+							`password` = ?, `session_version` = `session_version` + 1,
+							`diaChi` = ?, `hoTen` = ?, `email` = ?,
 							`dienThoai` = ?, `quyen` = ?, `maNQ` = ?, `id_khoa` = ?
 						WHERE `id` = ?"
 					);
@@ -302,8 +329,8 @@ class UserPeer
 					);
 				}
 			} else {
-				$passwordHash = md5($user->getUser("password"));
-				$statement = $connect->prepare("UPDATE `user` SET `password` = ? WHERE `id` = ?");
+				$passwordHash = PasswordHash::create($user->getUser("password"));
+				$statement = $connect->prepare("UPDATE `user` SET `password` = ?, `session_version` = `session_version` + 1 WHERE `id` = ?");
 				$statement->bind_param('si', $passwordHash, $userId);
 			}
 		}
@@ -314,18 +341,59 @@ class UserPeer
 		return ($insertId == 0) ? $user->getUser("id") : $insertId;
 	}
 
+	function changePassword($user, $newPassword)
+	{
+		$userId = (int) $user->getUser('id');
+		$oldHash = $user->getUser('password');
+		$newHash = PasswordHash::create($newPassword);
+		$saved = $this->replacePasswordHash($userId, $oldHash, $newHash, true);
+		if ($saved) {
+			$previousUsername = $_SESSION['sUserName'] ?? '';
+			$_SESSION['sUserName'] = $user->getUser('username');
+			try {
+				$this->setLog($user, 'Đổi mật khẩu');
+			} catch (Throwable $e) {
+				error_log('Unable to write password change audit log.');
+			} finally {
+				$_SESSION['sUserName'] = $previousUsername;
+			}
+		}
+		return $saved;
+	}
+
+	private function replacePasswordHash(int $userId, string $oldHash, string $newHash, bool $revokeSessions = false): bool
+	{
+		global $connect;
+		$sql = 'UPDATE `user` SET `password` = ?';
+		if ($revokeSessions) {
+			$sql .= ', `session_version` = `session_version` + 1';
+		}
+		$statement = $connect->prepare($sql . ' WHERE `id` = ? AND BINARY `password` = ? AND `nd_block` = 0');
+		$statement->bind_param('sis', $newHash, $userId, $oldHash);
+		$saved = $statement->execute() && $statement->affected_rows === 1;
+		$statement->close();
+		return $saved;
+	}
+
 	function updateLock($userId, $nd_block = 0)
 	{
 		global $connect;
 		$userId = (int) $userId;
 		$nd_block = (int) $nd_block;
 		$user = $this->getUserID($userId);
+		if (!$user || (int) $user->get('adminType') !== 0) return false;
+		if ((int) $user->get('nd_block') === $nd_block) return true;
 		$user->set('nd_block', $nd_block);
 		$this->setLog($user, "Khóa người dùng");
-		$statement = $connect->prepare("UPDATE `user` SET `nd_block` = ? WHERE `id` = ?");
+		// Enforce Administrator protection atomically, including concurrent requests.
+		$statement = $connect->prepare("UPDATE `user` SET `nd_block` = ? WHERE `id` = ? AND `adminType` = 0");
 		$statement->bind_param('ii', $nd_block, $userId);
-		$statement->execute();
-		$statement->close();
+		try {
+			if (!$statement->execute()) throw new RuntimeException('Unable to update user lock');
+			return $statement->affected_rows === 1;
+		} finally {
+			$statement->close();
+		}
 	}
 
 	function setToken($userId, $token)
@@ -334,8 +402,13 @@ class UserPeer
 		$userId = (int) $userId;
 		$statement = $connect->prepare("UPDATE `user` SET `token` = ? WHERE `id` = ?");
 		$statement->bind_param('si', $token, $userId);
-		$statement->execute();
-		$statement->close();
+		try {
+			if (!$statement->execute()) {
+				throw new RuntimeException('Unable to persist login token');
+			}
+		} finally {
+			$statement->close();
+		}
 	}
 
 	function getToken($userId)
@@ -366,15 +439,24 @@ class UserPeer
 		$statement->close();
 	}
 
-	function getListUser()
+	function getListUser($idKhoa = null)
 	{
-		$sSQL = "SELECT * FROM `user` LEFT JOIN `nhomquyen` ON user.maNQ = nhomquyen.maNQ";
+		global $connect;
+		$sSQL = "SELECT * FROM `user`";
 		$sSQL .= " WHERE `id` != '11'";
 
-		if ($_SESSION["AdminType"] != 1) {
+		if ($_SESSION["AdminType"] != 1 || $idKhoa !== null) {
 			$sSQL .= " AND `adminType` = '0'";
 		}
-		$result = $this->dbsql->query($sSQL);
+		if ($idKhoa !== null) {
+			$sSQL .= " AND user.id_khoa = ?";
+		}
+		$statement = $connect->prepare($sSQL);
+		if ($idKhoa !== null) {
+			$statement->bind_param('s', $idKhoa);
+		}
+		$statement->execute();
+		$result = $statement->get_result();
 
 		$arrList = [];
 		$i = 0;
@@ -382,6 +464,7 @@ class UserPeer
 			$arrList[$i] = $this->setUser($row);
 			$i++;
 		}
+		$statement->close();
 		return $arrList;
 	}
 
@@ -404,13 +487,19 @@ class UserPeer
 	{
 		global $connect;
 		$maUser = (int) $maUser;
+		$target = $this->getUserID($maUser);
+		if (!$target || (int) $target->get('adminType') !== 0) return false;
 		$user = new User;
 		$user->set("id", $maUser);
 		$this->setLog($user, "Xóa user");
-		$statement = $connect->prepare("DELETE FROM user WHERE id = ?");
+		$statement = $connect->prepare("DELETE FROM user WHERE id = ? AND adminType = 0");
 		$statement->bind_param('i', $maUser);
-		$statement->execute();
-		$statement->close();
+		try {
+			if (!$statement->execute()) throw new RuntimeException('Unable to delete user');
+			return $statement->affected_rows === 1;
+		} finally {
+			$statement->close();
+		}
 	}
 }
 ?>

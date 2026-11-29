@@ -28,7 +28,7 @@ class logAction
 
 		$arrLog = $this->logPeer->getListLog($username, $chucnang, $page, _ITEMS_PER_PAGE_ADMIN_);
 		$numLog = $this->logPeer->getCount($username, $chucnang);
-		$pageNav = new PageNav($numLog, _ITEMS_PER_PAGE_ADMIN_, $page, "page", "select_user=$username&txtChucNang=$chucnang");
+		$pageNav = new PageNav($numLog, _ITEMS_PER_PAGE_ADMIN_, $page, "page", http_build_query(["select_user" => $username, "txtChucNang" => $chucnang]));
 		$sPage = $pageNav->renderNav();
 
 		$this->request->setAttribute("listNguoiDung", $arrUser);

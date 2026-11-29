@@ -24,7 +24,7 @@ $chucnang = $request->getAttribute("chucnang");
 						if($user->get("username")==$username) $select="selected";
 						if($user->get("id")!=11){
 			?>
-				<option value="<?=$user->get("username")?>" <?=$select?>><?=$user->get("username")?></option>
+				<option value="<?=htmlspecialchars((string) $user->get("username"), ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8")?>" <?=$select?>><?=htmlspecialchars((string) $user->get("username"), ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8")?></option>
 			<?
 						}
 					}
@@ -33,7 +33,7 @@ $chucnang = $request->getAttribute("chucnang");
 		   </select> 
 		</label>
 		<label class="control-label col-md-1" style="padding-top: 16px;">Chức năng : </label>
-		<label class="control-label col-md-3"><input name="txtChucNang" id="txtChucNang" type="text" value="<?=$chucnang?>" class="form-control"></label>
+		<label class="control-label col-md-3"><input name="txtChucNang" id="txtChucNang" type="text" value="<?=htmlspecialchars((string) $chucnang, ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8")?>" class="form-control"></label>
 		<label class="col-md-3" style="padding-top: 9px;padding-left: 0px;"><button id="submit" class="btn btn-secondary submit" style="float: none;">Xem </button></label>		
 	  </div>
 	  <input type="hidden" name="cmd" id="cmd" value="200">
@@ -62,18 +62,18 @@ $chucnang = $request->getAttribute("chucnang");
 ?>
 			<tr>
 			  <td  align="center"><?=$i?></td>	
-			  <td><?=$log->get("ngay")?></td>
-			  <td><?=$log->get("ten")?></td>
+			  <td><?=htmlspecialchars((string) $log->get("ngay"), ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8", false)?></td>
+			  <td><?=htmlspecialchars((string) $log->get("ten"), ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8")?></td>
 			  
-			  <td><?=$log->get("chucnang")?></td>
-			  <td><?=$log->get("noidung")?></td>
-			  <td><?=$log->get("noidungcu")?></td>			  
+			  <td><?=htmlspecialchars((string) $log->get("chucnang"), ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8", false)?></td>
+			  <td><?=htmlspecialchars((string) $log->get("noidung"), ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8", false)?></td>
+			  <td><?=htmlspecialchars((string) $log->get("noidungcu"), ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8", false)?></td>
 			  <td align="center">
 <?
 			if($_SESSION["AdminType"]==1){
 		?>
 			  <button class="delete btn btn-danger" title="Xóa" data-toggle="tooltip"><i class="glyphicon glyphicon-trash"></i></button>
-			  <input type="hidden" name = "id" id = "id" value="<?=$log->get("logID")?>"
+			  <input type="hidden" name = "id" id = "id" value="<?=(int) $log->get("logID")?>">
 		<?
 			}
 		?>	

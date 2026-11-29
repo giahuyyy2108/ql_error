@@ -10,10 +10,10 @@ A {
 	FONT-FAMILY: tahoma, sans-serif
 }
 
-A {
+/* A {
 	COLOR: #000099;
 	TEXT-DECORATION: none
-}
+} */
 
 A:hover {
 	TEXT-DECORATION: underline

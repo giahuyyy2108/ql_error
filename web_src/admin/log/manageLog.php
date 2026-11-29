@@ -15,7 +15,7 @@ $logPeer = new LogPeer();
 
 $arrLog = $logPeer->getListLog($username,$chucnang,$page, _ITEMS_PER_PAGE_ADMIN_);
 $numLog = $logPeer->getCount($username,$chucnang);
-$pageNav = new PageNav($numLog,_ITEMS_PER_PAGE_ADMIN_,$page,"page","cmd=200&select_user=$username&txtChucNang=$chucnang");
+$pageNav = new PageNav($numLog,_ITEMS_PER_PAGE_ADMIN_,$page,"page",http_build_query(["cmd" => 200, "select_user" => $username, "txtChucNang" => $chucnang]));
 $sPage = $pageNav->renderNav();
 
 

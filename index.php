@@ -1,5 +1,16 @@
 <?PHP
-//error_reporting(0);
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+ini_set('zend.exception_ignore_args', '1');
+error_reporting(E_ALL);
+require_once __DIR__ . '/web_src/common/InternalError.php';
+$loginInProgress = false;
+set_exception_handler(function (Throwable $error) use (&$loginInProgress) {
+	if ($loginInProgress && session_status() === PHP_SESSION_ACTIVE) {
+		(new Request())->resetLoginSession();
+	}
+	InternalError::respond($error);
+});
 ob_start();
 date_default_timezone_set('Asia/Saigon');
 //ini_set('max_execution_time', '300');
@@ -20,7 +31,9 @@ $util = new Util;
 
 // kiem tra login
 session_name("sAdminID");
-session_start();
+if (!session_start()) {
+	throw new RuntimeException('Unable to start session');
+}
 /*
 $now = time();
 if (isset($_SESSION['discard_after']) && $now > $_SESSION['discard_after']) {
@@ -50,8 +63,11 @@ if ( !isset($_SESSION["sUserName"]) ){
 	$_SESSION["sUserLogin"]	 = false;		
 }
 
+// Cập nhật quyền trước khi kiểm tra quyền truy cập chức năng.
+$request->refreshUserRole();
+
 // lay ma yeu cau
-$handle_url = $_GET['handle_url'];
+$handle_url = $_GET['handle_url'] ?? '';
 
 //echo 3;	
 // khoi tao lop xu ly
@@ -59,19 +75,39 @@ if($handle_url == ""){
 	$handle_url = _DEFAULT_HANDLE_;
 }
 
-$listHandle = explode("/",$handle_url);
+$listHandle = array_pad(explode("/",$handle_url), 2, '');
+
+// A verified weak password grants access only to password change and logout.
+if (!empty($_SESSION['pendingPasswordChange'])) {
+	$allowed = strtolower($listHandle[0]) === 'login'
+		&& in_array(strtolower($listHandle[1]), array('changepass', 'savepass', 'logout'), true);
+	if (!$allowed) {
+		if (strtolower($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'xmlhttprequest') {
+			ob_end_clean();
+			http_response_code(403);
+			$request->json_response(json_encode(array(
+				'success' => false,
+				'message' => 'Bạn cần đổi mật khẩu trước khi sử dụng hệ thống.',
+				'passwordChangeRequired' => true
+			), JSON_UNESCAPED_UNICODE));
+			return false;
+		}
+		header('Location: ' . _DEFAULT_URL_ . 'login/changePass/');
+		return false;
+	}
+}
 
 if($listHandle[0] == "refreshSession"){
 	//echo("refreshSession");
 	ob_end_clean();
 	if(!$_SESSION["sUserLogin"]){		
-		echo("Tài khoản này đã được login bởi máy khác");
+		echo("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.");
 	}
 	return false;
 }
 
 // kiem tra login
-if(!$_SESSION["sUserLogin"]){
+if(!$_SESSION["sUserLogin"] && empty($_SESSION['pendingPasswordChange'])){
 	$isAjax = isset($_SERVER['HTTP_X_REQUESTED_WITH'])
 		&& strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest';
 	if ($isAjax && $listHandle[0] != _DEFAULT_LOGIN_) {
@@ -164,6 +200,7 @@ ob_start("ob_gzhandler");
 
 // thuc hien method
 // Return null khi xu ly ajax, print khong can giao dien admin
+$loginInProgress = strcasecmp($listHandle[0], 'login') === 0 && strcasecmp($method, 'login') === 0;
 $method_return = $class_handle->$method();
 
 if($method_return!= null){	

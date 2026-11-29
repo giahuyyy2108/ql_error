@@ -32,9 +32,15 @@
           <section class="login_content">
             <form name="frmLogin" action="<?=_DEFAULT_URL_?>login/login/" method="post"> 							
 							<h1>Đăng nhập hệ thống</h1>
-							<div style="color:red;padding: 0px 0px 10px 0;"><?=$request->getAttribute("msg")?></div>
+							<div id="login-message" style="color:red;padding: 0px 0px 10px 0;"><?=htmlspecialchars((string) $request->getAttribute("msg"), ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8")?></div>
+							<?php if ((int) $request->getAttribute('login-retry-after') > 0): ?>
+							<div id="login-lock-notice" class="alert alert-warning" role="status">
+								Thử lại sau <strong id="login-countdown" data-seconds="<?=(int) $request->getAttribute('login-retry-after')?>"><?=gmdate('i:s', (int) $request->getAttribute('login-retry-after'))?></strong>
+								<br><a href="<?=_DEFAULT_URL_?>login/">Đăng nhập bằng tài khoản khác</a>
+							</div>
+							<?php endif; ?>
 							<div>
-								<input type="text" id="txtUserName" name="txtUserName" value="<?=$request->getAttribute("username")?>" class="form-control" placeholder="Username" required="" <?=$request->getAttribute("login-disabled")?>/>
+								<input type="text" id="txtUserName" name="txtUserName" value="<?=htmlspecialchars((string) $request->getAttribute('username'), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')?>" class="form-control" placeholder="Username" required="" <?=$request->getAttribute("login-disabled")?>/>
 							</div>
 							<div>
 								<input type="password" id="<?=$request->getAttribute("pass")?>" name="<?=$request->getAttribute("pass")?>" class="form-control" placeholder="Password" required="" <?=$request->getAttribute("login-disabled")?>/>
@@ -57,7 +63,28 @@
     </div>
   </body>
 <script language="javascript">
-	document.getElementById("txtUserName").focus();
+	(function () {
+		var username = document.getElementById('txtUserName');
+		var countdown = document.getElementById('login-countdown');
+		if (!countdown) {
+			username.focus();
+			return;
+		}
+		var deadline = Date.now() + Number(countdown.dataset.seconds) * 1000;
+		var timer = setInterval(updateCountdown, 250);
+		function updateCountdown() {
+			var remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+			countdown.textContent = String(Math.floor(remaining / 60)).padStart(2, '0') + ':' + String(remaining % 60).padStart(2, '0');
+			if (remaining === 0) {
+				clearInterval(timer);
+				document.getElementById('login-message').textContent = '';
+				document.getElementById('login-lock-notice').textContent = 'Bạn có thể đăng nhập lại.';
+				document.forms.frmLogin.querySelectorAll('input:disabled').forEach(function (input) { input.disabled = false; });
+				username.focus();
+			}
+		}
+		updateCountdown();
+	})();
 </script>
 </html>
 

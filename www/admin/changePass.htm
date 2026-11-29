@@ -1,48 +1,189 @@
-<?
-	$user = $request->getAttribute("user");
-	$msg = $request->getAttribute("msg");
+<?php
+$forced = (bool) $request->getAttribute('forcedPasswordChange');
+$error = $request->getAttribute('passwordChangeError');
+if ($forced):
 ?>
-	<div class="x_panel">
-	  <div class="x_title">
-		<h2>Đổi mật khẩu <small>người dùng</small></h2>
-		<div class="clearfix"></div>
-	  </div>
-	  <div class="x_content">
-		<form action="<?=_DEFAULT_URL_?>login/savePass/" id="changepass" method="POST" data-parsley-validate class="form-horizontal form-label-left">
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Đổi mật khẩu - <?= htmlspecialchars(_DEFAULT_TITLE_, ENT_QUOTES, 'UTF-8') ?></title>
+    <link rel="icon" href="<?= _DEFAULT_LOGO_ ?>">
+    <link rel="stylesheet" href="<?= _DEFAULT_URL_ ?>css/bootstrap.min.css">
+    <link rel="stylesheet" href="<?= _DEFAULT_URL_ ?>css/custom.css">
+</head>
+<body class="login password-change-page">
+<main class="container">
+<?php endif; ?>
+<style>
+    .password-change-page > main {
+        padding: 5vh 15px;
+    }
+    .password-change-card {
+        width: 100%;
+        max-width: 540px;
+        margin: 20px auto;
+        padding: 24px;
+        background: #fff;
+        border: 1px solid #e4e7eb;
+        border-radius: 10px;
+        box-shadow: 0 4px 18px rgba(42, 63, 84, .08);
+        color: #34495e;
+    }
+    .password-change-card h2 {
+        margin: 0 0 20px;
+        padding-bottom: 16px;
+        border-bottom: 1px solid #e9edf0;
+        font-size: 22px;
+        font-weight: 600;
+    }
+    .password-change-card .form-group {
+        margin: 0 0 18px;
+    }
+    .password-change-card label {
+        display: block;
+        margin-bottom: 7px;
+        font-weight: 600;
+    }
+    .password-change-card .form-control {
+        height: 42px;
+        border-radius: 5px;
+    }
+    .password-change-card .form-control:focus {
+        border-color: #169f85;
+        box-shadow: 0 0 0 2px rgba(22, 159, 133, .12);
+    }
+    .password-change-card #password-rules {
+        margin-top: 12px;
+        padding: 12px 14px;
+        background: #f6f8f9;
+        border: 1px solid #e4e7eb;
+        border-radius: 6px;
+        font-size: 13px;
+    }
+    .password-change-card #password-rules ul {
+        margin: 6px 0 0;
+    }
+    .password-change-card #password-rules li {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 7px 0;
+    }
+    .password-change-card #password-rules li + li {
+        border-top: 1px solid #e4e7eb;
+    }
+    .password-change-card .rule-status {
+        flex: 0 0 auto;
+        font-weight: 600;
+        white-space: nowrap;
+    }
+    .password-change-card .rule-status.text-success { color: #087d64; }
+    .password-change-card .rule-status.text-danger { color: #b84141; }
+    .password-change-card .password-change-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin: 24px 0 0;
+    }
+    .password-change-card .password-change-actions .btn {
+        flex: 1 1 auto;
+        margin: 0;
+        padding: 10px 16px;
+        border-radius: 5px;
+    }
+    .password-change-card .btn-success {
+        background: #169f85;
+        border-color: #169f85;
+    }
+    .password-change-card .btn-success:hover,
+    .password-change-card .btn-success:focus {
+        background: #12836e;
+        border-color: #12836e;
+    }
+    @media (max-width: 480px) {
+        .password-change-card {
+            padding: 16px;
+            margin: 10px auto;
+        }
+        .password-change-card #password-rules {
+            padding: 10px;
+        }
+        .password-change-card #password-rules li {
+            gap: 8px;
+        }
+    }
+</style>
+<div class="password-change-card">
+    <h2>Đổi mật khẩu</h2>
+        <?php if ($forced): ?>
+            <div class="alert alert-warning" role="alert">Mật khẩu hiện tại chưa đáp ứng yêu cầu bảo mật. Bạn cần đổi mật khẩu trước khi sử dụng hệ thống.</div>
+        <?php endif; ?>
+        <?php if ($error !== ''): ?>
+            <div class="alert alert-danger" role="alert"><?= htmlspecialchars($error, ENT_QUOTES, 'UTF-8') ?></div>
+        <?php endif; ?>
+        <form action="<?= _DEFAULT_URL_ ?>login/savePass/" id="changepass" method="post" class="form-horizontal form-label-left">
+            <input type="hidden" name="csrf" value="<?= htmlspecialchars($request->getAttribute('passwordChangeCsrf'), ENT_QUOTES, 'UTF-8') ?>">
+            <div class="form-group">
+                <label for="oldpass">Mật khẩu cũ <span class="required">*</span></label>
+                <input type="password" id="oldpass" name="oldpass" required autocomplete="current-password" class="form-control">
+            </div>
+            <div class="form-group">
+                <label for="newpass">Mật khẩu mới <span class="required">*</span></label>
+                <input type="password" id="newpass" name="newpass" required minlength="8" autocomplete="new-password" class="form-control" aria-describedby="password-rules">
+                <div id="password-rules">
+                    <strong>Mật khẩu phải đáp ứng đầy đủ:</strong>
+                    <ul class="list-unstyled">
+                        <li data-password-rule="length"><span>Ít nhất 8 ký tự</span><span class="rule-status text-danger" aria-label="Chưa đạt">Chưa đạt</span></li>
+                        <li data-password-rule="letters"><span>Có chữ in hoa và chữ thường</span><span class="rule-status text-danger" aria-label="Chưa đạt">Chưa đạt</span></li>
+                        <li data-password-rule="digit"><span>Có ít nhất một chữ số</span><span class="rule-status text-danger" aria-label="Chưa đạt">Chưa đạt</span></li>
+                        <li data-password-rule="special"><span>Có ít nhất một ký tự đặc biệt (!, @, #, $)</span><span class="rule-status text-danger" aria-label="Chưa đạt">Chưa đạt</span></li>
+                    </ul>
+                </div>
+            </div>
+            <div class="form-group">
+                <label for="verifypass">Xác nhận mật khẩu mới <span class="required">*</span></label>
+                <input type="password" id="verifypass" name="verifypass" required autocomplete="new-password" class="form-control">
+            </div>
+            <div class="password-change-actions">
+                <button type="submit" class="btn btn-success">Thay đổi mật khẩu</button>
+                <?php if ($forced): ?>
+                    <a class="btn btn-default" href="<?= _DEFAULT_URL_ ?>login/logout/">Đăng xuất</a>
+                <?php endif; ?>
+            </div>
+        </form>
+</div>
+<script>
+(function () {
+    var password = document.getElementById('newpass');
+    var rules = {
+        length: function (value) { return Array.from(value).length >= 8; },
+        letters: function (value) { return /\p{Lu}/u.test(value) && /\p{Ll}/u.test(value); },
+        digit: function (value) { return /\p{Nd}/u.test(value); },
+        special: function (value) { return /[\p{P}\p{S}]/u.test(value); }
+    };
 
-		  <!-- <div class="form-group">
-			<label class="control-label col-md-3 col-sm-3 col-xs-12" for="first-name">Tên đăng nhập 
-			</label>
-			<div class="col-md-12 col-sm-12 col-xs-12" style="padding-top: 5px;font-size: 18px;">
-			  <?=$user->getUser("username")?>
-			</div>
-		  </div> -->
-		  <div class="form-group">
-			<label class="control-label col-md-3 col-sm-3 col-xs-12" for="last-name">Mật khẩu cũ <span class="required">*</span>
-			</label>
-			<div class="col-md-12 col-sm-12 col-xs-12">
-			  <input type="password" id="oldpass" name="oldpass" required="required" class="form-control col-md-7 col-xs-12">
-			</div>
-		  </div>
-		  <div class="form-group">
-			<label for="middle-name" class="control-label col-md-3 col-sm-3 col-xs-12">Mật khẩu mới <span class="required">*</span></label>
-			<div class="col-md-12 col-sm-12 col-xs-12">
-			  <input type="password" id="newpass" name="newpass" required="required" class="form-control col-md-7 col-xs-12" type="text">
-			</div>
-		 </div>
-		 <div class="form-group">
-			<label for="middle-name" class="control-label col-md-3 col-sm-3 col-xs-12">Xác nhận lại mật khẩu <span class="required">*</span></label>
-			<div class="col-md-12 col-sm-12 col-xs-12">
-			  <input type="password" id="verifypass" name="verifypass" required="required" class="form-control col-md-7 col-xs-12" type="text">
-			</div>
-		 </div>
-		 <!-- <div class="ln_solid"></div> -->
-		  <div class="form-group">
-			<div class="col-md-12 col-sm-12 col-xs-12 col-md-offset-3">			  
-			  <button type="submit" class="btn btn-success " style="margin: 10px 0;">Thay đổi mật khẩu</button>			  
-			</div>
-		  </div>
+    function updatePasswordRules() {
+        Object.keys(rules).forEach(function (rule) {
+            var valid = rules[rule](password.value);
+            var status = document.querySelector('[data-password-rule="' + rule + '"] .rule-status');
+            status.classList.toggle('text-success', valid);
+            status.classList.toggle('text-danger', !valid);
+            status.textContent = valid ? '✓ Đạt' : 'Chưa đạt';
+            status.setAttribute('aria-label', valid ? 'Đạt' : 'Chưa đạt');
+        });
+    }
 
-		</form>
-	  </div>
-	</div>
+    password.addEventListener('input', updatePasswordRules);
+    password.addEventListener('change', updatePasswordRules);
+    window.addEventListener('pageshow', updatePasswordRules);
+    updatePasswordRules();
+})();
+</script>
+<?php if ($forced): ?>
+</main>
+</body>
+</html>
+<?php endif; ?>

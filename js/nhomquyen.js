@@ -14,7 +14,7 @@ function init_DataTables() {
 			},
 			error: function (response) {
 				  alert(JSON.stringify(response))
-			},	
+			}
 		},	
 		"pageLength": $('#pageLength').val(),	
 		"searching": false,
@@ -38,7 +38,8 @@ function init_DataTables() {
 			{
 				"targets": 1,
 				"width": '50%', 								
-				"data" : "tenNQ"	
+				"data" : "tenNQ",
+				"render": renderTextCell
 			},										
 			{                
 				"targets": 2,
@@ -47,7 +48,7 @@ function init_DataTables() {
 				"sortable": false,
 				"render": function ( data, type, row ) {
 					var save = "",update = "", del = "", id = "", polyci = "";
-					id = '<input type="hidden" name = "id" id = "id" value="'+data+'">';
+					id = '<input type="hidden" name = "id" id = "id" value="'+escapeHtml(data)+'">';
 					update = '<a class="edit" title="Sửa" data-toggle="tooltip"><i class="glyphicon glyphicon-pencil" style="color: #bc7bff;"></i></a> &nbsp';
 					del = '<a class="delete" title="Xóa" data-toggle="tooltip"><i class="glyphicon glyphicon-trash" style="color: red;"></i></a>';
 					polyci = '<a class="polici" title="Phân quyền" data-toggle="tooltip"><i class="glyphicon glyphicon-globe" style="color: blue;"></i></a> &nbsp';
@@ -68,6 +69,7 @@ function init_DataTables() {
 				"previous":   "Trước"
 			}
 		},
+		drawCallback: function(){ hiddenButton(); },
 		initComplete: function(){
 			hiddenButton();
 		}	
@@ -79,21 +81,6 @@ $(document).ready(function() {
 	init_DataTables();		
 	
 	$('[data-toggle="tooltip"]').tooltip();				
-	// update data
-	$(document).on("click", ".add", function(){			
-		if(confirm("Bạn có chắc muốn cập nhật dữ liệu này không !")){
-			updateData($(this), $("#ULocal").val()+'nhomquyen/save/','Nhóm quyền đã được cập nhật thành công.');	
-		}
-	});
-	
-	// Edit row on edit button click
-	$(document).on("click", ".edit", function(){	
-		save = '<a id="btn-update" class="add" title="Lưu" data-toggle="tooltip"><i class="glyphicon glyphicon-floppy-disk" style="color: green;"></i></a>';
-		addInput($('#datatable-nhomquyen'),$(this).closest('tr'));
-		$(this).closest('tr').find(".polici, .edit, .delete").toggle();			
-		$(this).closest('tr').find("td:eq(2)").append(save);	
-	});
-	
 	// Delete row on delete button click
 	$(document).on("click", ".delete", function(){
 		if(confirm("Bạn có chắc muốn xóa dữ liệu này không !")){
@@ -102,58 +89,143 @@ $(document).ready(function() {
 		}		
 	});
 
-	$(document).on("click", ".polici", function(){
-		var tr = $(this).closest('tr');
-		var row = table.row( tr );
-		
-		$("#modal-phanquyen").modal({
-			backdrop: "static"					
-		});
+	var $permissionModal = $("#modal-phanquyen");
+	var $permissionSave = $permissionModal.find(".save-hang-modal");
+	var permissionLoad = null;
+	var permissionSaving = false;
 
-		$("#modal-phanquyen .modal-title").html("Phân quyền nhóm : " + row.data().tenNQ);
-		
-		var maNQ = getId($(this)); 
-		
-		url = $("#ULocal").val()+'nhomquyen/phanquyen/';
-			// Save data
-		$.ajax({
-			url: url,
-			data: {						
-					'maNQ' : maNQ
-				  },
-			type: 'POST',
-			dataType : "text",
-			cache: false,
-			//async: false,
-			error: function(htmlText){		
-				alert("loi :"+JSON.stringify(htmlText));
+	$("#datatable-nhomquyen").on("click", ".polici", function(){
+		var group = table.row($(this).closest("tr")).data();
+		if (!group || permissionSaving) return;
+		if (permissionLoad) permissionLoad.abort();
+		$permissionSave.prop("disabled", true);
+		$permissionModal.find(".modal-title").text("Phân quyền nhóm: " + group.tenNQ);
+		$permissionModal.find(".modal-body").text("Đang tải quyền...");
+		$permissionModal.modal({backdrop: "static"});
+		permissionLoad = $.ajax({
+			url: $("#ULocal").val() + "nhomquyen/phanquyen/",
+			type: "POST",
+			data: {maNQ: group.maNQ},
+			dataType: "html",
+			success: function(html){
+				$permissionModal.find(".modal-body").html(html);
+				var $form = $permissionModal.find("#frmQuyen");
+				if ($form.length !== 1 || String($form.find('[name="username"]').val()) !== String(group.maNQ)) {
+					$permissionModal.find(".modal-body").text("Không thể tải nhóm quyền. Vui lòng thử lại.");
+					return;
+				}
+				$permissionSave.prop("disabled", false);
 			},
-			success : function(htmlText) {	
-				$("#modal-phanquyen .modal-body").html(htmlText);
-				$("#username").val(row.data().maNQ);
+			error: function(xhr, status){
+				if (status !== "abort") $permissionModal.find(".modal-body").text("Không thể tải quyền nhóm. Vui lòng thử lại.");
 			}
 		});
-	});		
-	
-	$(document).on("click", ".save-hang-modal", function(){
-		if(confirm("Bạn có chắc muốn phân quyền cho nhóm không !")){
-			url = $("#ULocal").val()+'nhomquyen/savePhanquyen/';
-			$.ajax({
-				type: 'post',
-				url: url,
-				data: $('#frmQuyen').serialize(),
-				dataType : "JSON",
-				cache: false,			
-				error: function(json){		
-					alert("loi :"+JSON.stringify(json));
-				},
-				success: function (json) {
-					alert('Đã lưu quyền cho nhóm');
+	});
+
+	$permissionModal.on("hide.bs.modal", function(event){
+		if (permissionSaving) event.preventDefault();
+		else if (permissionLoad) permissionLoad.abort();
+	});
+
+	$permissionSave.on("click", function(){
+		var $form = $permissionModal.find("#frmQuyen");
+		if (permissionSaving || $form.length !== 1 || !$form.find('[name="username"]').val()) return;
+		if (!confirm("Lưu quyền nhóm và cập nhật quyền của tất cả người dùng thuộc nhóm? Quyền đã phân riêng sẽ được thay thế bằng quyền mới của nhóm.")) return;
+		var data = $form.serialize();
+		permissionSaving = true;
+		$permissionSave.prop("disabled", true);
+		$form.find("input[type=checkbox]").prop("disabled", true);
+		$.ajax({
+			type: "POST",
+			url: $("#ULocal").val() + "nhomquyen/savePhanquyen/",
+			data: data,
+			dataType: "json",
+			success: function(result){
+				if (result && result.success === true) {
+					permissionSaving = false;
+					$permissionModal.modal("hide");
+					table.ajax.reload(hiddenButton, false);
+					modalAlert("Đã lưu và đồng bộ quyền cho người dùng thuộc nhóm.");
+				} else {
+					alert("Không thể lưu đầy đủ quyền nhóm. Vui lòng thử lại.");
 				}
-			});
-		}		
-	});		
-	
+			},
+			error: function(xhr){
+				var result = xhr.responseJSON;
+				var message = result && typeof result.message === "string" ? result.message : "Không thể lưu quyền nhóm. Vui lòng thử lại.";
+				alert(message);
+			},
+			complete: function(){
+				permissionSaving = false;
+				$permissionSave.prop("disabled", false);
+				$form.find("input[type=checkbox]").prop("disabled", false);
+			}
+		});
+	});
+
+	var $addModal = $("#modal-add-nhomquyen");
+	var $addForm = $("#form-add-nhomquyen");
+	var $addError = $("#new-nhomquyen-error");
+	var adding = false;
+	var editingId = 0;
+	$("#datatable-nhomquyen").on("click", ".edit", function(){
+		var $row = $(this).closest("tr");
+		var group = table.row($row).data();
+		if (!group || adding) return;
+		editingId = group.maNQ;
+		$addModal.find(".modal-title").text("Sửa nhóm quyền");
+		$("#new-nhomquyen-name").val(group.tenNQ);
+		$addError.hide();
+		$addModal.modal({backdrop: "static"});
+	});
+	$("#btn-add-nhomquyen").on("click", function(){
+		editingId = 0;
+		$addModal.find(".modal-title").text("Thêm nhóm quyền");
+		$addForm[0].reset();
+		$addError.hide();
+		$addModal.modal({backdrop: "static"});
+	});
+	$addModal.on("shown.bs.modal", function(){
+		$("#new-nhomquyen-name").focus();
+	}).on("hide.bs.modal", function(event){
+		if (adding) event.preventDefault();
+	});
+	$addForm.on("submit", function(event){
+		event.preventDefault();
+		if (adding) return;
+		var name = $.trim($("#new-nhomquyen-name").val());
+		if (!name) {
+			$addError.text("Vui lòng nhập tên nhóm quyền.").show();
+			return;
+		}
+		adding = true;
+		$addError.hide();
+		$addForm.find("button[type=submit]").prop("disabled", true);
+		$.ajax({
+			url: $("#ULocal").val() + "nhomquyen/save/",
+			type: "POST",
+			dataType: "json",
+			data: {id: editingId, data: JSON.stringify([name])},
+			success: function(result){
+				if (result && result.message && result.message.flag === true) {
+					adding = false;
+					$addModal.modal("hide");
+					table.ajax.reload(hiddenButton);
+					modalAlert(editingId ? "Cập nhật nhóm quyền thành công." : "Thêm nhóm quyền thành công.");
+				} else {
+					$addError.text(result && result.message && result.message.errorMessage || "Không thể lưu nhóm quyền.").show();
+				}
+			},
+			error: function(){
+				$addError.text("Không thể lưu nhóm quyền. Vui lòng thử lại.").show();
+			},
+			complete: function(){
+				adding = false;
+				$addForm.find("button[type=submit]").prop("disabled", false);
+			}
+		});
+	});
+
 	$("#btnSearch").click(function(){
 		$('#datatable-nhomquyen').DataTable().ajax.reload(hiddenButton);		
 	});
@@ -164,6 +236,7 @@ $(document).ready(function() {
     });
 });	
 function hiddenButton(){
+	$("#btn-add-nhomquyen").toggle($("#role-nhomquyen-save").val() === "true");
 	if($("#role-nhomquyen-save").val() == "false"){
 		$(".add-new").hide();
 		$(".edit").hide();

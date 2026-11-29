@@ -17,7 +17,8 @@ class PageNav
 
 		$queryString = http_build_query([$start_name => '']);
 
-		$this->url = $_SERVER['REQUEST_URI'] . '?' . $extra_arg . $queryString;
+		$path = '/' . ltrim(explode('?', $_SERVER['REQUEST_URI'] ?? '/', 2)[0], '/');
+		$this->url = htmlspecialchars($path . '?' . $extra_arg . $queryString, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', false);
 	}
 
 	function renderNav($offset = 4)

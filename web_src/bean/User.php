@@ -16,6 +16,7 @@ class User
 	var $nd_block;
 	var $changeQuyen;
 	var $token;
+	var $session_version;
 
 	function User()
 	{

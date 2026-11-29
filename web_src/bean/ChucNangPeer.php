@@ -35,7 +35,7 @@ class ChucNangPeer
 	function getChucNang()
 	{
 		$sSQL = " SELECT * FROM chucnang ";
-		$sSQL .= " ORDER BY `order` ASC";
+		$sSQL .= " ORDER BY `order` ASC, maChucNang ASC";
 
 		$result = $this->dbsql->query($sSQL);
 		$arrList = [];

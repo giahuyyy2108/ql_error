@@ -1,40 +1,30 @@
 <?php
+require_once "web_src/common/PermissionSelection.php";
 // Build the permission tree in menu order. Each level is nested below the
 // closest preceding item of the previous level (0 > 1 > 2 > actions).
 $permissionNodes = array();
 $permissionRoots = array();
 $lastAtLevel = array();
 $nodeId = 0;
-$i = 0;
+$permissionGroups = PermissionSelection::catalog($listChucNang ?: array());
+$i = count($permissionGroups);
 
-if ($listChucNang != false) {
-    foreach ($listChucNang as $chucnang) {
-        $level = (int) $chucnang->get('level');
-        if ($level < 0 || $level > 2) {
-            continue;
-        }
-
-        $role = '';
-        if ($level === 0) {
-            $role = (string) $chucnang->get('parentQuyen');
-        } elseif ($level === 1) {
-            $role = (string) $chucnang->get('url');
-            if ($chucnang->get('parentQuyen') !== '') {
-                $role = (string) $chucnang->get('parentQuyen');
-            }
-        } else {
-            $role = (string) $chucnang->get('url');
-        }
+if ($permissionGroups) {
+    foreach ($permissionGroups as $groupIndex => $group) {
+        $level = $group['level'];
+        $role = $group['role'];
+        $isHeading = $group['heading'];
 
         $parentId = ($level > 0 && isset($lastAtLevel[$level - 1]))
             ? $lastAtLevel[$level - 1] : null;
 
         $permissionNodes[$nodeId] = array(
             'level' => $level,
-            'title' => (string) $chucnang->get('tenChucNang'),
+            'title' => $group['title'],
             'role' => $role,
-            'group' => $i,
-            'checked' => $role !== '' && $this->request->checkRoleUser($role, $quyen),
+            'group' => $groupIndex,
+            'checked' => !$isHeading && $role !== '' && $this->request->checkRoleUser($role, $quyen),
+            'heading' => $isHeading,
             'children' => array()
         );
 
@@ -55,27 +45,33 @@ if ($listChucNang != false) {
         // Each comma-separated action is a child of its menu item. Keep the
         // original checkbox<i>[] names so both save endpoints still work.
         if ($level > 0) {
-            $actionNames = explode(',', (string) $chucnang->get('tenChucNangCon'));
-            $actionRoles = explode(',', (string) $chucnang->get('urlChucNangCon'));
-            foreach ($actionNames as $key => $actionName) {
-                $actionName = trim($actionName);
-                $actionRole = isset($actionRoles[$key]) ? trim($actionRoles[$key]) : '';
-                if ($actionName === '' || $actionRole === '') {
-                    continue;
-                }
-
+            foreach ($group['actions'] as $action) {
+                $actionName = $action['title'];
+                $actionRole = $action['role'];
                 $permissionNodes[$nodeId] = array(
                     'level' => $level + 1,
                     'title' => $actionName,
                     'role' => $actionRole,
-                    'group' => $i,
+                    'group' => $groupIndex,
                     'checked' => $this->request->checkRoleUser($actionRole, $quyen),
+                    'heading' => false,
                     'children' => array()
                 );
                 $permissionNodes[$currentId]['children'][] = $nodeId++;
             }
         }
-        $i++;
+    }
+}
+
+// Rebuild the heading state from the actual permissions in its subtree.
+foreach (array_reverse(array_keys($permissionNodes)) as $id) {
+    if ($permissionNodes[$id]['heading']) {
+        foreach ($permissionNodes[$id]['children'] as $childId) {
+            if ($permissionNodes[$childId]['checked']) {
+                $permissionNodes[$id]['checked'] = true;
+                break;
+            }
+        }
     }
 }
 

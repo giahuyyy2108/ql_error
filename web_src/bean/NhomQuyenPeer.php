@@ -81,15 +81,18 @@ class NhomQuyenPeer
 		$tenNQ = $_nhomquyen->get("tenNQ");
 
 		if ($_nhomquyen->get("maNQ") == 0 || $_nhomquyen->get("maNQ") == "") {
-			$statement = $connect->prepare("INSERT INTO `nhomquyen` (`maNQ`, `tenNQ`) VALUES (?, ?)");
-			$statement->bind_param('is', $maNQ, $tenNQ);
+			$statement = $connect->prepare("INSERT INTO `nhomquyen` (`tenNQ`, `quyen`) VALUES (?, '')");
+			$statement->bind_param('s', $tenNQ);
 		} else {
 			$statement = $connect->prepare("UPDATE `nhomquyen` SET `tenNQ` = ? WHERE `maNQ` = ?");
 			$statement->bind_param('si', $tenNQ, $maNQ);
 		}
 
 		$this->setLog($_nhomquyen);
-		$statement->execute();
+		if (!$statement->execute()) {
+			$statement->close();
+			throw new RuntimeException('Không thể lưu nhóm quyền.');
+		}
 		$insertId = $statement->insert_id;
 		$statement->close();
 		return ($insertId == 0) ? $maNQ : $insertId;
@@ -102,10 +105,31 @@ class NhomQuyenPeer
 		$quyen = $_nhomquyen->get("quyen");
 
 		$this->setLog($_nhomquyen, "Đổi quyền");
-		$statement = $connect->prepare("UPDATE `nhomquyen` SET `quyen` = ? WHERE `maNQ` = ?");
-		$statement->bind_param('si', $quyen, $maNQ);
-		$statement->execute();
+		$statement = $connect->prepare(
+			"UPDATE `nhomquyen` AS nq
+			LEFT JOIN `user` AS u ON u.maNQ = nq.maNQ
+			SET nq.quyen = ?, u.quyen = ?
+			WHERE nq.maNQ = ?"
+		);
+		$statement->bind_param('ssi', $quyen, $quyen, $maNQ);
+		if (!$statement->execute()) {
+			$statement->close();
+			throw new RuntimeException('Không thể đồng bộ quyền của nhóm.');
+		}
 		$statement->close();
+		$saved = $this->getNQID($maNQ);
+		if (!$saved || $saved->get('quyen') !== $quyen) {
+			throw new RuntimeException('Quyền nhóm lưu không đầy đủ.');
+		}
+		$statement = $connect->prepare("SELECT COUNT(*) FROM `user` WHERE maNQ = ? AND NOT (BINARY quyen <=> BINARY ?)");
+		$statement->bind_param('is', $maNQ, $quyen);
+		$statement->execute();
+		$statement->bind_result($mismatchCount);
+		$statement->fetch();
+		$statement->close();
+		if ($mismatchCount > 0) {
+			throw new RuntimeException('Quyền người dùng chưa được đồng bộ đầy đủ.');
+		}
 		return $maNQ;
 	}
 

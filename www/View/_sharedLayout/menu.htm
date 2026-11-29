@@ -6,10 +6,7 @@
         $strEndL0 = "";
         $strEndL1 = "";	
         if($listChucNang!=false){		
-            foreach($listChucNang as $chucnang){
-                $tmpQuyen = $chucnang->get("url");
-                if($tmpQuyen=="") $tmpQuyen = $chucnang->get("parentQuyen");
-                if($request->checkRole($tmpQuyen)) {
+            foreach($request->getVisibleMenu($listChucNang) as $chucnang){
                     if($chucnang->get("level") == '0'){
                     
     ?>			
@@ -44,7 +41,6 @@
                         <li><a href="<?=_DEFAULT_URL_?><?=$chucnang->get("url")?>/"><?=$chucnang->get("tenChucNang")?></a></li>
     <?			
                     }
-                }
             }
     ?>
                 <?=$strEndL1?>

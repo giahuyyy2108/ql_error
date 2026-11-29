@@ -54,7 +54,7 @@ class db_mysql
         if ($connect == "") {
             if ($database != "")
                 $this->db_name = $database;
-            $this->dbconn = $this->serverconn->select_db($this->db_name) or $this->halt("Couldn't use this database:" . $this->db_name);
+            $this->dbconn = $this->serverconn->select_db($this->db_name) or $this->halt("Couldn't select database.");
         }
     }
 
@@ -62,7 +62,7 @@ class db_mysql
     {
         global $connect;
         if ($query_string != "") {
-            $this->query_id = $connect->query($query_string) or $this->halt("Khong the thuc hien cau TRUY VAN: $query_string");
+            $this->query_id = $connect->query($query_string) or $this->halt("Database query failed.");
             $this->query_count++;
 
         }
@@ -123,10 +123,7 @@ class db_mysql
 
     public function halt($msg)
     {
-        echo "<center><b>ERROR</b></center><br/>";
-        echo $msg;
-        echo "L&#7895;i khi th&#7921;c thi c&acirc;u l&#7879;nh SQL. Xin b&aacute;o cho admin bi&#7871;t v&#7873; l&#7895;i n&agrave;y. Xin c&#7843;m &#417;n!<br><a href='javascript:history.back(-1);'>Back</a>";
-        die();
+        throw new RuntimeException($msg);
     }
 }
 

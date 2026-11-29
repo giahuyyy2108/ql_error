@@ -1,4 +1,5 @@
 <?PHP
+require_once __DIR__ . '/Csrf.php';
 $attribute;
 $title = "";
 $responseJson = "";
@@ -20,7 +21,7 @@ class Request
 		$GLOBALS['title'] = $title;
 	}
 
-	function getParameter($key, $checkSQL = true)
+	function getParameter($key, $checkSQL = true, $postOnly = false)
 	{
 		global $connect;
 		if (isset($_POST[$key])) {
@@ -39,7 +40,7 @@ class Request
 			return $value;
 		}
 
-		if (isset($_GET[$key])) {
+		if (!$postOnly && isset($_GET[$key])) {
 			$value = $_GET[$key];
 			if ($key === 'data') {
 				$decodedValue = json_decode($value, true);
@@ -56,6 +57,42 @@ class Request
 		}
 
 		return "";
+	}
+
+	function getPostParameter($key, $checkSQL = true)
+	{
+		return $this->getParameter($key, $checkSQL, true);
+	}
+
+	function requirePostMutation(array $requiredFields, bool $plainMessage = false): bool
+	{
+		if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+			header('Allow: POST');
+			http_response_code(405);
+			$code = 'METHOD_NOT_ALLOWED';
+			$message = 'Chức năng này chỉ chấp nhận phương thức POST.';
+		} elseif (!Csrf::isValid()) {
+			Csrf::reject($this, $plainMessage);
+			return false;
+		} else {
+			foreach ($requiredFields as $field) {
+				if (!isset($_POST[$field]) || !is_string($_POST[$field])) {
+					http_response_code(400);
+					$code = 'INVALID_POST_DATA';
+					$message = 'Dữ liệu gửi lên không đầy đủ hoặc không hợp lệ.';
+					break;
+				}
+			}
+			if (!isset($code)) {
+				return true;
+			}
+		}
+		$this->json_response(json_encode([
+			'success' => false,
+			'code' => $code,
+			'message' => $plainMessage ? $message : ['flag' => false, 'errorMessage' => $message]
+		], JSON_UNESCAPED_UNICODE));
+		return false;
 	}
 
 
@@ -78,6 +115,39 @@ class Request
 		$_SESSION["quyen"] = explode(",", $listRole);
 	}
 
+	function refreshUserRole()
+	{
+		$pending = $_SESSION['pendingPasswordChange'] ?? null;
+		$loggedIn = !empty($_SESSION['sUserLogin']);
+		if (!$loggedIn && !$pending) {
+			return;
+		}
+
+		$userPeer = new UserPeer;
+		$userId = $loggedIn ? ($_SESSION['sUserID'] ?? 0) : ($pending['id'] ?? 0);
+		$version = $loggedIn ? ($_SESSION['sessionVersion'] ?? null) : ($pending['sessionVersion'] ?? null);
+		$user = $userPeer->getUserID($userId);
+		if (!$user || (int) $user->getUser('nd_block') !== 0
+			|| !is_string($version) || $version === '' || $version !== $user->getUser('session_version')) {
+			$this->resetLoginSession();
+			return;
+		}
+		if (!$loggedIn) {
+			return;
+		}
+
+		$_SESSION["AdminType"] = $user->getUser("adminType");
+		$this->setRole((string) $user->getUser("quyen"));
+	}
+
+	function resetLoginSession()
+	{
+		$_SESSION = ['sUserLogin' => false, 'sUserName' => '', 'AdminType' => 0, 'quyen' => []];
+		if (session_status() === PHP_SESSION_ACTIVE) {
+			session_regenerate_id(true);
+		}
+	}
+
 	function checkRoleUser($role, $quyen)
 	{
 		if (!is_array($quyen))
@@ -92,6 +162,32 @@ class Request
 		if ($_SESSION["AdminType"] == 1)
 			return true;
 		return $this->checkRoleUser($role, $_SESSION["quyen"]);
+	}
+
+	function getVisibleMenu($functions)
+	{
+		$visible = array();
+		$parents = array();
+		foreach ($functions as $key => $function) {
+			$level = (int) $function->get('level');
+			foreach (array_keys($parents) as $parentLevel) {
+				if ($parentLevel >= $level) {
+					unset($parents[$parentLevel]);
+				}
+			}
+			$url = (string) $function->get('url');
+			if ($level === 0 || $url === '') {
+				$parents[$level] = $key;
+				continue;
+			}
+			if ($this->checkRole($url)) {
+				$visible[$key] = true;
+				foreach ($parents as $parentKey) {
+					$visible[$parentKey] = true;
+				}
+			}
+		}
+		return array_intersect_key($functions, $visible);
 	}
 
 	function checkRoles($class, $method, $strRole)

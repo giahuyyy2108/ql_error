@@ -354,25 +354,25 @@ function addInput (table, obj, flag = "edit"){
 			switch($(listCol[i]).attr("data-type")) {
 				case "Date":
 					$(this).addClass('td-input');
-					$(this).html('<input type="text" data-field="Input" class="dd_mm_yyyy typeDate '+tmp+'" placeholder="DD/MM/YYYY"  value="' + data_default + '">');
+					$(this).html('<input type="text" data-field="Input" class="dd_mm_yyyy typeDate '+tmp+'" placeholder="DD/MM/YYYY"  value="' + escapeHtml(data_default) + '">');
 					arrayType[0] = 1;
 					//initDay();
 					break;
 				case "Number":
 					$(this).addClass('td-input');
-					$(this).html('<input type="text" data-field="Input" class="typeNumber '+tmp+'" ' + length + ' placeholder="Number"  value="' + data_default + '">');
+					$(this).html('<input type="text" data-field="Input" class="typeNumber '+tmp+'" ' + length + ' placeholder="Number"  value="' + escapeHtml(data_default) + '">');
 					arrayType[1] = 1;
 					//initNumber();
 					break;
 				case "NoNumber":
 					$(this).addClass('td-input');
-					$(this).html('<input type="text" data-field="Input" class="typeNoNumber '+tmp+'" ' + length + ' placeholder="Number"  value="' + data_default + '">');
+					$(this).html('<input type="text" data-field="Input" class="typeNoNumber '+tmp+'" ' + length + ' placeholder="Number"  value="' + escapeHtml(data_default) + '">');
 					arrayType[1] = 1;
 					//initNumber();
 					break;
 				case "Email":
 					$(this).addClass('td-input');
-					$(this).html('<input type="text" data-field="Input" class="typeEmail '+tmp+'" placeholder="Email" data-formance_algorithm=\'complex\'  value="' + data_default + '">');
+					$(this).html('<input type="text" data-field="Input" class="typeEmail '+tmp+'" placeholder="Email" data-formance_algorithm=\'complex\'  value="' + escapeHtml(data_default) + '">');
 					arrayType[2] = 1;
 					break;
 				case "Select":
@@ -406,16 +406,16 @@ function addInput (table, obj, flag = "edit"){
 					else{
 						data = data_default;
 					}
-					$(this).html('<input type="text" data-field="Input" class="form-control '+tmp+'" ' + length + ' value="' + data + '">');	
+					$(this).html('<input type="text" data-field="Input" class="form-control '+tmp+'" ' + length + ' value="' + escapeHtml(data) + '">');
 					break;	
 
 					case "Password":
 						$(this).addClass('td-input');
-						$(this).html('<input type="password" data-field="Input" class="form-control '+tmp+'" value="' + data_default + '">');		
+						$(this).html('<input type="password" data-field="Input" class="form-control '+tmp+'" value="' + escapeHtml(data_default) + '">');
 						break;
 					case "File":
 						$(this).addClass('td-input');
-						$(this).html('<input type="file" data-field="Input" class="'+tmp+'" value="' + data_default + '">');		
+						$(this).html('<input type="file" data-field="Input" class="'+tmp+'" value="' + escapeHtml(data_default) + '">');
 						break;
 
 					case "maBenhNhan":
@@ -428,7 +428,7 @@ function addInput (table, obj, flag = "edit"){
 						else {
 							data = data_default;
 						}
-						$(this).html('<input type="text" data-field="Input" maxlength="8" class="form-control ' + tmp + '" ' + length + ' value="' + data + '">');
+						$(this).html('<input type="text" data-field="Input" maxlength="8" class="form-control ' + tmp + '" ' + length + ' value="' + escapeHtml(data) + '">');
 						var $input = $(this).find('input[type="text"]');
 						$input.on('keypress', function (e) {
 							if (e.key < '0' || e.key > '9') {
@@ -495,7 +495,7 @@ function addInput (table, obj, flag = "edit"){
 
 					case "namSinh":
 						$(this).addClass('td-input');
-						$(this).html('<input type="text" maxLength="4" name="namsinh" data-field="Input" class=" form-control' + tmp + '" ' + length + '  value="' + data_default + '">');
+						$(this).html('<input type="text" maxLength="4" name="namsinh" data-field="Input" class=" form-control' + tmp + '" ' + length + '  value="' + escapeHtml(data_default) + '">');
 						arrayType[1] = 1;
 						var currentYear = new Date().getFullYear();
 
@@ -547,7 +547,7 @@ function addInput (table, obj, flag = "edit"){
 						else {
 							data = data_default;
 						}
-						$(this).html('<input type="text" maxLength="30" name="hoten" data-field="Input" class="form-control ' + tmp + '" ' + length + ' value="' + data + '">');
+						$(this).html('<input type="text" maxLength="30" name="hoten" data-field="Input" class="form-control ' + tmp + '" ' + length + ' value="' + escapeHtml(data) + '">');
 						break;
 
 						case "SelectBenhNhan":
@@ -618,7 +618,7 @@ function addInput (table, obj, flag = "edit"){
 					else{
 						data = data_default;
 					}
-					$(this).html('<input type="text" name="phonggiuong" class="form-control '+tmp+'" ' + length + ' value="' + data + '">'+
+					$(this).html('<input type="text" name="phonggiuong" class="form-control '+tmp+'" ' + length + ' value="' + escapeHtml(data) + '">'+
 						 		'<input type="hidden" data-field="Input" name="phonggiuonghidden" value="">');	
 					break;	
 			}
@@ -732,7 +732,7 @@ function setDataRow(obj){
 			$(this).parent("td").removeClass('td-input');
 			if($(this).prop("tagName")=="SELECT"){
 				var valueSelect = $(this).children("option:selected").text();
-				$(this).parent("td").html('<input type="hidden" id = "selectid" value="'+$(this).val()+'">'+valueSelect);		
+				$(this).parent("td").html('<input type="hidden" id = "selectid" value="'+escapeHtml($(this).val())+'">'+escapeHtml(valueSelect));
 				return true;			
 			}
 			if($(this).attr('type')=='password') $(this).parent("td").html("");
@@ -741,7 +741,7 @@ function setDataRow(obj){
 					$(this).parent("td").html(numberFormat(stripNonNumeric($(this).val())));
 				}
 				else {
-					$(this).parent("td").html($(this).val());
+					$(this).parent("td").text($(this).val());
 				}
 			}
 		}
@@ -770,8 +770,18 @@ function getRowId(obj){
 	return id;
 }
 
+function escapeHtml(value) {
+	return String(value == null ? '' : value).replace(/[&<>"']/g, function(character) {
+		return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[character];
+	});
+}
+
+function renderTextCell(data, type) {
+	return type === 'display' || type === 'filter' ? escapeHtml(data) : data;
+}
+
 function modalAlert(content){
-	$('#modal_alert .modal-body').html("<p>"+content+"</p>");
+	$('#modal_alert .modal-body').empty().append($('<p>').text(content));
 	$('#modal_alert').modal('show')
 }
 
